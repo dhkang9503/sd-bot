@@ -18,20 +18,22 @@ from .trading_message_parser import ActionType, TargetKind, parse_message
 LOGGER = logging.getLogger(__name__)
 
 
+class TelegramSessionUnauthorizedError(RuntimeError):
+    """Raised when the configured Telethon session needs interactive login."""
+
+
 class TelegramTradingRunner:
     def __init__(
         self,
         *,
         api_id: int,
         api_hash: str,
-        phone: str | None,
         session: Path,
         chat_id: int,
         executor: ActionExecutor,
         state: StateStore,
     ):
         session.parent.mkdir(parents=True, exist_ok=True)
-        self.phone = phone
         self.chat_id = chat_id
         self.executor = executor
         self.state = state
@@ -47,7 +49,18 @@ class TelegramTradingRunner:
         )
 
     async def run(self) -> None:
-        await self.client.start(phone=self.phone)
+        # A systemd service has no interactive stdin. Never call start() here:
+        # it prompts for a login code when the session is missing or expired.
+        await self.client.connect()
+        if not await self.client.is_user_authorized():
+            raise TelegramSessionUnauthorizedError(
+                "Telegram session is not authorized. On the EC2 instance run: "
+                "sudo systemctl stop sd-bot.service && "
+                "cd /home/ubuntu/sd-bot && "
+                "sudo -u ubuntu -H .venv/bin/python -m live.telegram_auth; "
+                "then run: sudo systemctl reset-failed sd-bot.service && "
+                "sudo systemctl start sd-bot.service"
+            )
         LOGGER.info("Telegram listener started chat_id=%s", self.chat_id)
         await self.client.run_until_disconnected()
 

@@ -85,7 +85,6 @@ async def async_main() -> None:
     runner = TelegramTradingRunner(
         api_id=settings.telegram_api_id,
         api_hash=settings.telegram_api_hash,
-        phone=settings.telegram_phone,
         session=settings.telegram_session,
         chat_id=settings.telegram_chat_id,
         executor=executor,
