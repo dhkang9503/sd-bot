@@ -1,0 +1,23 @@
+[Unit]
+Description=SD Telegram Gate.io trading bot
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/sd-bot
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/home/ubuntu/sd-bot/.env
+ExecStart=/home/ubuntu/sd-bot/.venv/bin/python -m live
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

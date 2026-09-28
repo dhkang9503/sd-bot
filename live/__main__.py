@@ -4,12 +4,45 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from decimal import Decimal
 
 from .action_executor import ActionExecutor, ExecutionConfig
 from .config import Settings
 from .gateio_client import GateIOClient
 from .state_store import StateStore
 from .telegram_runner import TelegramTradingRunner
+
+
+async def log_startup_account(
+    settings: Settings, gateway: GateIOClient, logger: logging.Logger
+) -> None:
+    if not settings.gate_api_key or not settings.gate_api_secret:
+        logger.warning(
+            "Gate account snapshot skipped: GATE_API_KEY/GATE_API_SECRET not configured"
+        )
+        return
+
+    try:
+        account = await gateway.get_account()
+        total = Decimal(str(account.get("total") or "0"))
+        available = Decimal(str(account.get("available") or "0"))
+        unrealised_pnl = Decimal(str(account.get("unrealised_pnl") or "0"))
+        reserve = total * settings.margin_reserve_pct / Decimal("100")
+        usable = total - reserve
+        logger.warning(
+            "Gate futures account currency=%s total=%s available=%s "
+            "unrealised_pnl=%s reserve=%s usable_capital=%s",
+            account.get("currency", settings.gate_settle.upper()),
+            total,
+            available,
+            unrealised_pnl,
+            reserve,
+            usable,
+        )
+    except Exception:
+        if settings.gate_live_trading:
+            raise
+        logger.exception("Gate account snapshot failed; continuing in DRY-RUN mode")
 
 
 async def async_main() -> None:
@@ -20,14 +53,10 @@ async def async_main() -> None:
     )
     logger = logging.getLogger(__name__)
     logger.warning(
-        "starting trading listener mode=%s chat_id=%s capital=%s USDT "
-        "usable=%s USDT reserve=%s%% max_leverage=%sx",
+        "starting trading listener mode=%s chat_id=%s "
+        "reserve=%s%% max_leverage=%sx",
         "LIVE" if settings.gate_live_trading else "DRY-RUN",
         settings.telegram_chat_id,
-        settings.strategy_capital_usdt,
-        settings.strategy_capital_usdt
-        * (100 - settings.margin_reserve_pct)
-        / 100,
         settings.margin_reserve_pct,
         settings.max_leverage,
     )
@@ -45,7 +74,6 @@ async def async_main() -> None:
         state,
         ExecutionConfig(
             live_trading=settings.gate_live_trading,
-            capital_usdt=settings.strategy_capital_usdt,
             margin_reserve_pct=settings.margin_reserve_pct,
             max_leverage=settings.max_leverage,
             grid_points=settings.entry_grid_points,
@@ -64,6 +92,7 @@ async def async_main() -> None:
         state=state,
     )
     try:
+        await log_startup_account(settings, gateway, logger)
         await runner.run()
     finally:
         await runner.close()

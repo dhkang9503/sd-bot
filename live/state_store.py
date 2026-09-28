@@ -131,7 +131,14 @@ class StateStore:
                 if signal["status"] in {"ACTIVE", "PARTIAL"}
             ]
 
-    def upsert_signal(self, action: Action, plan_hash: str) -> dict[str, Any] | None:
+    def upsert_signal(
+        self,
+        action: Action,
+        plan_hash: str,
+        *,
+        account_total: Any | None = None,
+        planned_margin: Any | None = None,
+    ) -> dict[str, Any] | None:
         if (
             action.signal_id is None
             or not action.symbols
@@ -163,6 +170,16 @@ class StateStore:
                 ),
                 "stop_loss": (
                     str(action.stop_loss) if action.stop_loss is not None else None
+                ),
+                "account_total_at_entry": (
+                    str(account_total)
+                    if account_total is not None
+                    else (previous or {}).get("account_total_at_entry")
+                ),
+                "planned_margin": (
+                    str(planned_margin)
+                    if planned_margin is not None
+                    else (previous or {}).get("planned_margin")
                 ),
                 "plan_hash": plan_hash,
                 "status": "ACTIVE",

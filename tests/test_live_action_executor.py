@@ -29,6 +29,7 @@ class FakeGate:
     def __init__(self):
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.next_id = 1
+        self.account = {"total": "1000", "available": "1000"}
         self.positions = {
             "BTCUSDT": {"size": "0", "entry_price": "0", "mark_price": "80000"},
             "ETHUSDT": {"size": "0", "entry_price": "0", "mark_price": "2000"},
@@ -42,6 +43,10 @@ class FakeGate:
             min_size=Decimal("1"),
             max_leverage=Decimal("100"),
         )
+
+    async def get_account(self) -> dict[str, Any]:
+        self.calls.append(("get_account", {}))
+        return dict(self.account)
 
     async def set_leverage(self, symbol: str, leverage: int, margin_mode: str = "isolated"):
         self.calls.append(
@@ -89,7 +94,6 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.state,
             ExecutionConfig(
                 live_trading=True,
-                capital_usdt=Decimal("1000"),
                 margin_reserve_pct=Decimal("4"),
                 max_leverage=20,
                 grid_points=4,
@@ -130,13 +134,12 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("BTCUSDT", reloaded.get_signal(41)["symbol"])
         reloaded.close()
 
-    async def test_real_entry_uses_96_percent_capital_then_four_way_split(self):
+    async def test_real_entry_uses_96_percent_account_balance_then_four_way_split(self):
         executor = ActionExecutor(
             self.gate,
             self.state,
             ExecutionConfig(
                 live_trading=True,
-                capital_usdt=Decimal("1000"),
                 margin_reserve_pct=Decimal("4"),
                 max_leverage=20,
                 grid_points=4,
@@ -156,14 +159,28 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         # $1,000 × 96% × 20% / 4 = $48 margin per order. At 10x,
         # each order targets $480 of BTC before integer-contract rounding.
         self.assertEqual([60, 60, 59, 59], [order["size"] for order in orders[:4]])
+        self.assertEqual("1000", self.state.get_signal(1068)["account_total_at_entry"])
+        self.assertEqual("960", self.state.get_signal(1068)["planned_margin"])
 
     async def test_real_btc_and_eth_entry_plans_can_be_active_together(self):
-        await self.executor.execute_many(parse_record(MESSAGES[41]))
-        result = await self.executor.execute_many(parse_record(MESSAGES[40]))
+        await self.executor.execute_many(parse_record(MESSAGES[481]))
+        # BTC has reserved $480 (50% of the $960 usable pool), leaving $520
+        # available in a $1,000 account. ETH may consume the other $480.
+        self.gate.account["available"] = "520"
+        result = await self.executor.execute_many(parse_record(MESSAGES[483]))
 
         self.assertEqual("executed", result[0].status)
         self.assertEqual("BTCUSDT", self.state.active_signal_for_symbol("BTCUSDT")["symbol"])
         self.assertEqual("ETHUSDT", self.state.active_signal_for_symbol("ETHUSDT")["symbol"])
+
+    async def test_real_entry_is_rejected_when_four_percent_reserve_would_be_used(self):
+        self.gate.account["available"] = "519.99"
+
+        with self.assertRaises(ExecutionRejected):
+            await self.executor.execute_many(parse_record(MESSAGES[41]))
+
+        orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
+        self.assertEqual([], orders)
 
     async def test_real_concurrent_plans_cannot_exceed_shared_capital(self):
         await self.executor.execute_many(parse_record(MESSAGES[1068]))

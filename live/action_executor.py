@@ -31,6 +31,8 @@ class ExecutionRejected(RuntimeError):
 class Gateway(Protocol):
     async def get_contract(self, symbol: str) -> ContractSpec: ...
 
+    async def get_account(self) -> dict[str, Any]: ...
+
     async def set_leverage(
         self, symbol: str, leverage: int, margin_mode: str = "isolated"
     ) -> Any: ...
@@ -49,22 +51,12 @@ class Gateway(Protocol):
 @dataclass(frozen=True)
 class ExecutionConfig:
     live_trading: bool
-    capital_usdt: Decimal
     margin_reserve_pct: Decimal
     max_leverage: int
     grid_points: int
     margin_mode: str
     duplicate_window_seconds: int
     trigger_expiration_seconds: int
-
-    @property
-    def usable_capital_usdt(self) -> Decimal:
-        return (
-            self.capital_usdt
-            * (Decimal("100") - self.margin_reserve_pct)
-            / Decimal("100")
-        )
-
 
 @dataclass(frozen=True)
 class ExecutionResult:
@@ -221,16 +213,59 @@ class ActionExecutor:
         await self.gateway.set_leverage(
             symbol, action.leverage, margin_mode=self.config.margin_mode
         )
-        order_count = await self._place_entry_grid(action, spec, plan_hash)
+        account = await self.gateway.get_account()
+        account_total = _decimal_field(account, "total")
+        account_available = _decimal_field(account, "available")
+        if account_total <= 0:
+            raise ExecutionRejected("Gate futures account total balance is not positive")
+        if account_available < 0:
+            raise ExecutionRejected("Gate futures account available balance is negative")
+
+        reserve = (
+            account_total * self.config.margin_reserve_pct / Decimal("100")
+        )
+        usable_capital = account_total - reserve
+        requested_margin = (
+            usable_capital * requested_allocation / Decimal("100")
+        )
+        spendable_available = max(Decimal("0"), account_available - reserve)
+        if requested_margin > spendable_available:
+            raise ExecutionRejected(
+                "insufficient available balance while preserving reserve: "
+                f"total={account_total} available={account_available} "
+                f"reserve={reserve} requested={requested_margin}"
+            )
+        LOGGER.info(
+            "entry sizing signal=%s account_total=%s available=%s reserve=%s "
+            "requested_margin=%s",
+            action.signal_id,
+            account_total,
+            account_available,
+            reserve,
+            requested_margin,
+        )
+
+        order_count = await self._place_entry_grid(
+            action, spec, plan_hash, usable_capital
+        )
         if order_count == 0:
             raise ExecutionRejected(
                 "configured capital is too small for Gate's minimum contract size"
             )
-        self.state.upsert_signal(action, plan_hash)
+        self.state.upsert_signal(
+            action,
+            plan_hash,
+            account_total=account_total,
+            planned_margin=requested_margin,
+        )
         return ExecutionResult(action.type, "executed", f"placed {order_count} entry orders")
 
     async def _place_entry_grid(
-        self, action: Action, spec: ContractSpec, plan_hash: str
+        self,
+        action: Action,
+        spec: ContractSpec,
+        plan_hash: str,
+        usable_capital: Decimal,
     ) -> int:
         assert action.signal_id is not None
         assert action.leverage is not None
@@ -242,7 +277,7 @@ class ActionExecutor:
         for leg in action.entries:
             prices = _grid(leg.low, leg.high, self.config.grid_points, spec.price_step)
             leg_notional = (
-                self.config.usable_capital_usdt
+                usable_capital
                 * leg.weight_pct
                 / Decimal("100")
                 * Decimal(action.leverage)

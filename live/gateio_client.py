@@ -188,6 +188,14 @@ class GateIOClient:
                 }
             raise
 
+    async def get_account(self) -> dict[str, Any]:
+        data = await self._request(
+            "GET",
+            f"/futures/{self.settle}/accounts",
+            private=True,
+        )
+        return dict(data)
+
     async def create_futures_order(
         self,
         *,

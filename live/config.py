@@ -65,7 +65,6 @@ class Settings:
     gate_dedicated_account: bool
     gate_margin_mode: str
 
-    strategy_capital_usdt: Decimal
     margin_reserve_pct: Decimal
     max_leverage: int
     entry_grid_points: int
@@ -80,14 +79,11 @@ class Settings:
         dedicated_account = _bool("GATE_DEDICATED_ACCOUNT", False)
         api_key = os.getenv("GATE_API_KEY")
         api_secret = os.getenv("GATE_API_SECRET")
-        capital = _decimal("TRADING_CAPITAL_USDT", "1000")
         margin_reserve_pct = _decimal("MARGIN_RESERVE_PCT", "4")
         max_leverage = _int("MAX_LEVERAGE", 20)
         grid_points = _int("ENTRY_GRID_POINTS", 4)
         margin_mode = os.getenv("GATE_MARGIN_MODE", "isolated").strip().lower()
 
-        if capital <= 0:
-            raise ValueError("TRADING_CAPITAL_USDT must be positive")
         if margin_reserve_pct < 0 or margin_reserve_pct >= 100:
             raise ValueError("MARGIN_RESERVE_PCT must be at least 0 and below 100")
         if max_leverage <= 0:
@@ -124,7 +120,6 @@ class Settings:
             gate_live_trading=live_trading,
             gate_dedicated_account=dedicated_account,
             gate_margin_mode=margin_mode,
-            strategy_capital_usdt=capital,
             margin_reserve_pct=margin_reserve_pct,
             max_leverage=max_leverage,
             entry_grid_points=grid_points,
