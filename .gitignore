@@ -1,0 +1,7 @@
+.env
+*.session
+*.session-journal
+__pycache__/
+*.py[cod]
+live/trading_state.json
+live/.trading_state.json.*.tmp

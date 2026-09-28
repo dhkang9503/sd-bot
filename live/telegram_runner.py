@@ -1,0 +1,122 @@
+"""Telethon listener that parses channel posts and dispatches actions."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from telethon import TelegramClient, events
+
+from .action_executor import ActionExecutor
+from .state_store import StateStore, action_json
+from .trading_message_parser import ActionType, TargetKind, parse_message
+
+
+LOGGER = logging.getLogger(__name__)
+
+
+class TelegramTradingRunner:
+    def __init__(
+        self,
+        *,
+        api_id: int,
+        api_hash: str,
+        phone: str | None,
+        session: Path,
+        chat_id: int,
+        executor: ActionExecutor,
+        state: StateStore,
+    ):
+        session.parent.mkdir(parents=True, exist_ok=True)
+        self.phone = phone
+        self.chat_id = chat_id
+        self.executor = executor
+        self.state = state
+        # Receiving an update does not call send_read_acknowledge or mark_read.
+        self.client = TelegramClient(
+            str(session), api_id, api_hash, catch_up=True
+        )
+        self.client.add_event_handler(
+            self._on_message, events.NewMessage(chats=chat_id)
+        )
+        self.client.add_event_handler(
+            self._on_message, events.MessageEdited(chats=chat_id)
+        )
+
+    async def run(self) -> None:
+        await self.client.start(phone=self.phone)
+        LOGGER.info("Telegram listener started chat_id=%s", self.chat_id)
+        await self.client.run_until_disconnected()
+
+    async def close(self) -> None:
+        await self.client.disconnect()
+
+    async def _on_message(self, event: Any) -> None:
+        message = event.message
+        text = message.raw_text or ""
+        revision_time: datetime | None = message.edit_date or message.date
+        revision = revision_time.isoformat() if revision_time else "unknown"
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        event_key = f"{event.chat_id}:{message.id}:{revision}:{digest}"
+
+        if not self.state.claim_event(
+            event_key, int(event.chat_id), int(message.id), revision
+        ):
+            LOGGER.debug("duplicate Telegram event ignored message=%s", message.id)
+            return
+
+        try:
+            actions = parse_message(
+                text,
+                message_id=message.id,
+                reply_to_message_id=message.reply_to_msg_id,
+            )
+            await self._hydrate_reply_signal(actions)
+            results = await self.executor.execute_many(actions)
+            self.state.finish_event(event_key)
+            LOGGER.info(
+                "message=%s actions=%s",
+                message.id,
+                [f"{result.action_type.value}:{result.status}" for result in results],
+            )
+        except Exception as exc:
+            self.state.fail_event(event_key, str(exc))
+            LOGGER.exception("message execution failed message=%s", message.id)
+
+    async def _hydrate_reply_signal(self, actions: tuple[Any, ...]) -> None:
+        missing_ids = {
+            action.signal_id
+            for action in actions
+            if action.target is TargetKind.SIGNAL
+            and action.signal_id is not None
+            and self.state.get_signal(action.signal_id) is None
+        }
+        for signal_id in missing_ids:
+            original = await self.client.get_messages(self.chat_id, ids=signal_id)
+            if original is None:
+                continue
+            original_actions = parse_message(
+                original.raw_text or "",
+                message_id=original.id,
+                reply_to_message_id=original.reply_to_msg_id,
+            )
+            entry = next(
+                (
+                    action
+                    for action in original_actions
+                    if action.type is ActionType.UPSERT_ENTRY_PLAN
+                ),
+                None,
+            )
+            if entry is None:
+                continue
+            plan_hash = hashlib.sha256(action_json(entry).encode("utf-8")).hexdigest()
+            self.state.upsert_signal(entry, plan_hash)
+            LOGGER.info(
+                "restored reply target without replaying entry signal=%s symbol=%s",
+                signal_id,
+                entry.symbols[0],
+            )

@@ -1,0 +1,230 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from live.action_executor import ActionExecutor, ExecutionConfig, ExecutionRejected
+from live.gateio_client import ContractSpec
+from live.state_store import StateStore
+from live.trading_message_parser import parse_record
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA_FILE = ROOT / "data" / "trading_room" / "messages.jsonl"
+
+
+def load_messages() -> dict[int, dict[str, Any]]:
+    with DATA_FILE.open(encoding="utf-8") as source:
+        return {record["id"]: record for line in source if (record := json.loads(line))}
+
+
+MESSAGES = load_messages()
+
+
+class FakeGate:
+    def __init__(self):
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.next_id = 1
+        self.positions = {
+            "BTCUSDT": {"size": "0", "entry_price": "0", "mark_price": "80000"},
+            "ETHUSDT": {"size": "0", "entry_price": "0", "mark_price": "2000"},
+        }
+
+    async def get_contract(self, symbol: str) -> ContractSpec:
+        return ContractSpec(
+            contract="BTC_USDT" if symbol == "BTCUSDT" else "ETH_USDT",
+            quanto_multiplier=Decimal("0.0001") if symbol == "BTCUSDT" else Decimal("0.01"),
+            price_step=Decimal("0.1"),
+            min_size=Decimal("1"),
+            max_leverage=Decimal("100"),
+        )
+
+    async def set_leverage(self, symbol: str, leverage: int, margin_mode: str = "isolated"):
+        self.calls.append(
+            ("set_leverage", {"symbol": symbol, "leverage": leverage, "margin_mode": margin_mode})
+        )
+
+    async def get_position(self, symbol: str) -> dict[str, Any]:
+        return dict(self.positions[symbol])
+
+    async def create_futures_order(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("create_futures_order", dict(kwargs)))
+        if kwargs["price"] == 0:
+            symbol = kwargs["symbol"]
+            old_size = Decimal(self.positions[symbol]["size"])
+            if kwargs["close"]:
+                new_size = Decimal("0")
+            else:
+                new_size = old_size + Decimal(kwargs["size"])
+            self.positions[symbol]["size"] = str(new_size)
+        result = {"id": str(self.next_id)}
+        self.next_id += 1
+        return result
+
+    async def cancel_futures_order(self, order_id: str):
+        self.calls.append(("cancel_futures_order", {"order_id": order_id}))
+
+    async def create_price_order(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("create_price_order", dict(kwargs)))
+        result = {"id": str(self.next_id)}
+        self.next_id += 1
+        return result
+
+    async def cancel_price_order(self, order_id: str):
+        self.calls.append(("cancel_price_order", {"order_id": order_id}))
+
+
+class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.state_path = Path(self.temp.name) / "state.json"
+        self.state = StateStore(self.state_path)
+        self.gate = FakeGate()
+        self.executor = ActionExecutor(
+            self.gate,
+            self.state,
+            ExecutionConfig(
+                live_trading=True,
+                capital_usdt=Decimal("1000"),
+                margin_reserve_pct=Decimal("4"),
+                max_leverage=20,
+                grid_points=4,
+                margin_mode="isolated",
+                duplicate_window_seconds=30,
+                trigger_expiration_seconds=604800,
+            ),
+        )
+
+    async def asyncTearDown(self):
+        self.state.close()
+        self.temp.cleanup()
+
+    async def test_real_entry_message_creates_isolated_gate_grid(self):
+        result = await self.executor.execute_many(parse_record(MESSAGES[41]))
+
+        self.assertEqual("executed", result[0].status)
+        leverage_calls = [data for name, data in self.gate.calls if name == "set_leverage"]
+        orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
+        self.assertEqual(
+            [{"symbol": "BTCUSDT", "leverage": 10, "margin_mode": "isolated"}],
+            leverage_calls,
+        )
+        self.assertEqual(20, len(orders))
+        self.assertTrue(all(order["size"] < 0 for order in orders))
+        self.assertTrue(all(order["take_profit"] == Decimal("77700.0") for order in orders))
+        self.assertEqual(
+            [Decimal("77800.0"), Decimal("78033.3"), Decimal("78266.7"), Decimal("78500.0")],
+            [order["price"] for order in orders[:4]],
+        )
+        self.assertEqual([-30, -30, -30, -30], [order["size"] for order in orders[:4]])
+        self.assertEqual(20, len(self.state.open_orders(kinds=("ENTRY",))))
+
+        stored = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(1, stored["version"])
+        self.assertEqual("BTCUSDT", stored["signals"]["41"]["symbol"])
+        reloaded = StateStore(self.state_path)
+        self.assertEqual("BTCUSDT", reloaded.get_signal(41)["symbol"])
+        reloaded.close()
+
+    async def test_real_entry_uses_96_percent_capital_then_four_way_split(self):
+        executor = ActionExecutor(
+            self.gate,
+            self.state,
+            ExecutionConfig(
+                live_trading=True,
+                capital_usdt=Decimal("1000"),
+                margin_reserve_pct=Decimal("4"),
+                max_leverage=20,
+                grid_points=4,
+                margin_mode="isolated",
+                duplicate_window_seconds=30,
+                trigger_expiration_seconds=604800,
+            ),
+        )
+
+        await executor.execute_many(parse_record(MESSAGES[1068]))
+
+        orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
+        self.assertEqual(
+            [Decimal("79400.0"), Decimal("80000.0"), Decimal("80600.0"), Decimal("81200.0")],
+            [order["price"] for order in orders[:4]],
+        )
+        # $1,000 × 96% × 20% / 4 = $48 margin per order. At 10x,
+        # each order targets $480 of BTC before integer-contract rounding.
+        self.assertEqual([60, 60, 59, 59], [order["size"] for order in orders[:4]])
+
+    async def test_real_btc_and_eth_entry_plans_can_be_active_together(self):
+        await self.executor.execute_many(parse_record(MESSAGES[41]))
+        result = await self.executor.execute_many(parse_record(MESSAGES[40]))
+
+        self.assertEqual("executed", result[0].status)
+        self.assertEqual("BTCUSDT", self.state.active_signal_for_symbol("BTCUSDT")["symbol"])
+        self.assertEqual("ETHUSDT", self.state.active_signal_for_symbol("ETHUSDT")["symbol"])
+
+    async def test_real_concurrent_plans_cannot_exceed_shared_capital(self):
+        await self.executor.execute_many(parse_record(MESSAGES[1068]))
+
+        with self.assertRaises(ExecutionRejected):
+            await self.executor.execute_many(parse_record(MESSAGES[40]))
+
+    async def test_real_reply_cancel_only_cancels_stored_entry_orders(self):
+        await self.executor.execute_many(parse_record(MESSAGES[148]))
+        result = await self.executor.execute_many(parse_record(MESSAGES[151]))
+
+        cancel_calls = [data for name, data in self.gate.calls if name == "cancel_futures_order"]
+        self.assertEqual(12, len(cancel_calls))
+        self.assertEqual("executed", result[0].status)
+        self.assertEqual("CANCELLED", self.state.get_signal(148)["status"])
+        self.assertEqual([], self.state.open_orders(signal_id=148, kinds=("ENTRY",)))
+
+    async def test_real_reply_message_closes_the_referenced_signal(self):
+        await self.executor.execute_many(parse_record(MESSAGES[814]))
+        self.gate.positions["BTCUSDT"] = {
+            "size": "10",
+            "entry_price": "68000",
+            "mark_price": "69000",
+        }
+
+        result = await self.executor.execute_many(parse_record(MESSAGES[817]))
+
+        market_orders = [
+            data
+            for name, data in self.gate.calls
+            if name == "create_futures_order" and data["price"] == 0
+        ]
+        self.assertEqual(1, len(market_orders))
+        self.assertEqual(0, market_orders[0]["size"])
+        self.assertTrue(market_orders[0]["close"])
+        self.assertTrue(market_orders[0]["reduce_only"])
+        self.assertEqual("CLOSED", self.state.get_signal(814)["status"])
+        self.assertEqual("executed", result[0].status)
+
+    async def test_real_partial_take_profit_then_moves_stop_to_breakeven(self):
+        await self.executor.execute_many(parse_record(MESSAGES[1068]))
+        self.gate.positions["BTCUSDT"] = {
+            "size": "10",
+            "entry_price": "80000",
+            "mark_price": "81000",
+        }
+
+        results = await self.executor.execute_many(parse_record(MESSAGES[1076]))
+
+        market_orders = [
+            data
+            for name, data in self.gate.calls
+            if name == "create_futures_order" and data["price"] == 0
+        ]
+        triggers = [data for name, data in self.gate.calls if name == "create_price_order"]
+        self.assertEqual(-5, market_orders[-1]["size"])
+        self.assertFalse(market_orders[-1]["close"])
+        self.assertEqual(Decimal("80000"), triggers[-1]["trigger_price"])
+        self.assertEqual(2, triggers[-1]["rule"])
+        self.assertEqual(["executed", "executed"], [result.status for result in results])
+
+
+if __name__ == "__main__":
+    unittest.main()

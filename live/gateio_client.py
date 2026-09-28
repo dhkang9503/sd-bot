@@ -1,0 +1,297 @@
+"""Minimal asynchronous Gate API v4 USDT futures client."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import time
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any, Mapping
+from urllib.parse import urlencode
+
+import aiohttp
+
+
+class GateIOError(RuntimeError):
+    def __init__(self, status: int, label: str, detail: str):
+        super().__init__(f"Gate API error {status} {label}: {detail}")
+        self.status = status
+        self.label = label
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class ContractSpec:
+    contract: str
+    quanto_multiplier: Decimal
+    price_step: Decimal
+    min_size: Decimal
+    max_leverage: Decimal
+
+
+def gate_contract(symbol: str) -> str:
+    mapping = {"BTCUSDT": "BTC_USDT", "ETHUSDT": "ETH_USDT"}
+    try:
+        return mapping[symbol]
+    except KeyError as exc:
+        raise ValueError(f"unsupported Gate futures symbol: {symbol}") from exc
+
+
+def _query_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return str(value).lower()
+    return str(value)
+
+
+class GateIOClient:
+    API_PREFIX = "/api/v4"
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None,
+        api_secret: str | None,
+        host: str,
+        settle: str = "usdt",
+        live_trading: bool = False,
+        timeout_seconds: int = 15,
+    ):
+        self.api_key = api_key
+        self.api_secret = api_secret
+        self.host = host.rstrip("/")
+        self.settle = settle
+        self.live_trading = live_trading
+        self.timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+        self._session: aiohttp.ClientSession | None = None
+        self._contracts: dict[str, ContractSpec] = {}
+
+    async def __aenter__(self) -> "GateIOClient":
+        await self.open()
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        await self.close()
+
+    async def open(self) -> None:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=self.timeout)
+
+    async def close(self) -> None:
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+
+    def _sign(
+        self, method: str, path: str, query_string: str, payload: str, timestamp: str
+    ) -> Mapping[str, str]:
+        if not self.api_key or not self.api_secret:
+            raise RuntimeError("Gate API credentials are required for private requests")
+        payload_hash = hashlib.sha512(payload.encode("utf-8")).hexdigest()
+        sign_string = "\n".join(
+            (method.upper(), self.API_PREFIX + path, query_string, payload_hash, timestamp)
+        )
+        signature = hmac.new(
+            self.api_secret.encode("utf-8"),
+            sign_string.encode("utf-8"),
+            hashlib.sha512,
+        ).hexdigest()
+        return {"KEY": self.api_key, "Timestamp": timestamp, "SIGN": signature}
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        body: Mapping[str, Any] | None = None,
+        private: bool = False,
+    ) -> Any:
+        await self.open()
+        assert self._session is not None
+
+        items = [] if not params else [(key, _query_value(value)) for key, value in params.items()]
+        query_string = urlencode(items)
+        payload = "" if body is None else json.dumps(body, separators=(",", ":"))
+        headers = {"Accept": "application/json", "Content-Type": "application/json"}
+        if private:
+            timestamp = str(int(time.time()))
+            headers.update(self._sign(method, path, query_string, payload, timestamp))
+
+        url = self.host + self.API_PREFIX + path
+        if query_string:
+            url += "?" + query_string
+        async with self._session.request(
+            method.upper(), url, headers=headers, data=payload or None
+        ) as response:
+            raw = await response.text()
+            data: Any
+            try:
+                data = json.loads(raw) if raw else None
+            except json.JSONDecodeError:
+                data = raw
+            if response.status >= 400:
+                label = data.get("label", "UNKNOWN") if isinstance(data, dict) else "UNKNOWN"
+                detail = data.get("message", raw) if isinstance(data, dict) else raw
+                raise GateIOError(response.status, str(label), str(detail))
+            return data
+
+    def _require_live(self) -> None:
+        if not self.live_trading:
+            raise RuntimeError("Gate mutation blocked because GATE_LIVE_TRADING is false")
+
+    async def get_contract(self, symbol: str) -> ContractSpec:
+        contract = gate_contract(symbol)
+        if contract in self._contracts:
+            return self._contracts[contract]
+        data = await self._request(
+            "GET", f"/futures/{self.settle}/contracts/{contract}"
+        )
+        spec = ContractSpec(
+            contract=contract,
+            quanto_multiplier=Decimal(str(data["quanto_multiplier"])),
+            price_step=Decimal(str(data["order_price_round"])),
+            min_size=Decimal(str(data.get("order_size_min", "1"))),
+            max_leverage=Decimal(str(data.get("leverage_max", "0"))),
+        )
+        self._contracts[contract] = spec
+        return spec
+
+    async def set_leverage(
+        self, symbol: str, leverage: int, margin_mode: str = "isolated"
+    ) -> Any:
+        self._require_live()
+        contract = gate_contract(symbol)
+        return await self._request(
+            "POST",
+            f"/futures/{self.settle}/positions/{contract}/set_leverage",
+            params={"leverage": leverage, "margin_mode": margin_mode},
+            private=True,
+        )
+
+    async def get_position(self, symbol: str) -> dict[str, Any]:
+        contract = gate_contract(symbol)
+        try:
+            data = await self._request(
+                "GET",
+                f"/futures/{self.settle}/positions/{contract}",
+                private=True,
+            )
+            return dict(data)
+        except GateIOError as exc:
+            if exc.status == 404 or exc.label in {"POSITION_NOT_FOUND", "POSITION_EMPTY"}:
+                return {
+                    "contract": contract,
+                    "size": "0",
+                    "entry_price": "0",
+                    "mark_price": "0",
+                }
+            raise
+
+    async def create_futures_order(
+        self,
+        *,
+        symbol: str,
+        size: int,
+        price: Decimal,
+        tif: str,
+        text: str,
+        reduce_only: bool = False,
+        close: bool = False,
+        margin_mode: str = "isolated",
+        take_profit: Decimal | None = None,
+        stop_loss: Decimal | None = None,
+    ) -> dict[str, Any]:
+        self._require_live()
+        body: dict[str, Any] = {
+            "contract": gate_contract(symbol),
+            "size": str(size),
+            "price": str(price),
+            "tif": tif,
+            "text": text,
+            "reduce_only": reduce_only,
+            "pos_margin_mode": margin_mode,
+        }
+        if close:
+            body["close"] = True
+        if take_profit is not None:
+            body["tpsl_tp_trigger_price"] = str(take_profit)
+        if stop_loss is not None:
+            body["tpsl_sl_trigger_price"] = str(stop_loss)
+        data = await self._request(
+            "POST",
+            f"/futures/{self.settle}/orders",
+            body=body,
+            private=True,
+        )
+        return dict(data)
+
+    async def cancel_futures_order(self, order_id: str) -> Any:
+        self._require_live()
+        return await self._request(
+            "DELETE",
+            f"/futures/{self.settle}/orders/{order_id}",
+            private=True,
+        )
+
+    async def create_price_order(
+        self,
+        *,
+        symbol: str,
+        position_size: Decimal,
+        trigger_price: Decimal,
+        fraction: Decimal,
+        text: str,
+        margin_mode: str,
+        expiration: int,
+        rule: int,
+    ) -> dict[str, Any]:
+        self._require_live()
+        full_close = fraction >= Decimal("1")
+        if full_close:
+            size = 0
+        else:
+            quantity = max(Decimal("1"), abs(position_size) * fraction)
+            integer_quantity = int(quantity)
+            size = -integer_quantity if position_size > 0 else integer_quantity
+        side = "long" if position_size > 0 else "short"
+        initial: dict[str, Any] = {
+            "contract": gate_contract(symbol),
+            "size": size,
+            "price": "0",
+            "tif": "ioc",
+            "text": text,
+            "reduce_only": True,
+        }
+        if full_close:
+            initial["close"] = True
+        body = {
+            "initial": initial,
+            "trigger": {
+                "strategy_type": 0,
+                "price_type": 1,
+                "price": str(trigger_price),
+                "rule": rule,
+                "expiration": expiration,
+            },
+            # The two `close-*-order` values are read-only types generated for
+            # TP/SL attached to a normal order. Position triggers must use the
+            # writable plan-close type.
+            "order_type": f"plan-close-{side}-position",
+            "pos_margin_mode": margin_mode,
+        }
+        data = await self._request(
+            "POST",
+            f"/futures/{self.settle}/price_orders",
+            body=body,
+            private=True,
+        )
+        return dict(data)
+
+    async def cancel_price_order(self, order_id: str) -> Any:
+        self._require_live()
+        return await self._request(
+            "DELETE",
+            f"/futures/{self.settle}/price_orders/{order_id}",
+            private=True,
+        )

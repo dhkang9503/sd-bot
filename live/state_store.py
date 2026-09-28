@@ -1,0 +1,270 @@
+"""Atomic JSON state store used for idempotency and bot-order ownership."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Iterable
+
+from .trading_message_parser import Action
+
+
+def _empty_state() -> dict[str, Any]:
+    return {
+        "version": 1,
+        "events": {},
+        "signals": {},
+        "orders": {},
+        "action_dedup": {},
+    }
+
+
+class StateStore:
+    """Thread-safe JSON store with atomic replace on every mutation."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._data = self._load()
+
+    def _load(self) -> dict[str, Any]:
+        if not self.path.exists():
+            return _empty_state()
+        try:
+            with self.path.open("r", encoding="utf-8") as source:
+                data = json.load(source)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"cannot read trading state JSON: {self.path}") from exc
+        if not isinstance(data, dict) or data.get("version") != 1:
+            raise RuntimeError(f"unsupported trading state format: {self.path}")
+        for key in ("events", "signals", "orders", "action_dedup"):
+            if not isinstance(data.get(key), dict):
+                raise RuntimeError(f"invalid trading state section: {key}")
+        return data
+
+    def _save(self) -> None:
+        temporary = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+        try:
+            with temporary.open("w", encoding="utf-8", newline="\n") as target:
+                json.dump(
+                    self._data,
+                    target,
+                    ensure_ascii=False,
+                    indent=2,
+                    sort_keys=True,
+                )
+                target.write("\n")
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(temporary, self.path)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+
+    def close(self) -> None:
+        # Mutations are persisted eagerly; retained for the prior store API.
+        return None
+
+    def claim_event(
+        self, event_key: str, chat_id: int, message_id: int, revision: str
+    ) -> bool:
+        now = time.time()
+        with self._lock:
+            previous = self._data["events"].get(event_key)
+            if previous and previous["status"] in {"processing", "done"}:
+                return False
+            created_at = previous["created_at"] if previous else now
+            self._data["events"][event_key] = {
+                "event_key": event_key,
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "revision": revision,
+                "status": "processing",
+                "error": None,
+                "created_at": created_at,
+                "updated_at": now,
+            }
+            self._save()
+        return True
+
+    def finish_event(self, event_key: str) -> None:
+        self._set_event_status(event_key, "done", None)
+
+    def fail_event(self, event_key: str, error: str) -> None:
+        self._set_event_status(event_key, "failed", error[:2000])
+
+    def _set_event_status(self, event_key: str, status: str, error: str | None) -> None:
+        with self._lock:
+            event = self._data["events"].get(event_key)
+            if event is None:
+                return
+            event.update(status=status, error=error, updated_at=time.time())
+            self._save()
+
+    def get_signal(self, signal_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            signal = self._data["signals"].get(str(signal_id))
+            return dict(signal) if signal else None
+
+    def active_signal_for_symbol(self, symbol: str) -> dict[str, Any] | None:
+        with self._lock:
+            matches = [
+                signal
+                for signal in self._data["signals"].values()
+                if signal["symbol"] == symbol
+                and signal["status"] in {"ACTIVE", "PARTIAL"}
+            ]
+            if not matches:
+                return None
+            return dict(max(matches, key=lambda signal: signal["updated_at"]))
+
+    def active_signals(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                dict(signal)
+                for signal in self._data["signals"].values()
+                if signal["status"] in {"ACTIVE", "PARTIAL"}
+            ]
+
+    def upsert_signal(self, action: Action, plan_hash: str) -> dict[str, Any] | None:
+        if (
+            action.signal_id is None
+            or not action.symbols
+            or action.side is None
+            or action.leverage is None
+        ):
+            raise ValueError("entry action is missing signal identity")
+        with self._lock:
+            previous = self._data["signals"].get(str(action.signal_id))
+            self._data["signals"][str(action.signal_id)] = {
+                "signal_id": action.signal_id,
+                "symbol": action.symbols[0],
+                "side": action.side.value,
+                "leverage": action.leverage,
+                "allocation_pct": str(
+                    sum((leg.weight_pct for leg in action.entries), start=0)
+                ),
+                "entries": [
+                    {
+                        "step": leg.step,
+                        "low": str(leg.low),
+                        "high": str(leg.high),
+                        "weight_pct": str(leg.weight_pct),
+                    }
+                    for leg in action.entries
+                ],
+                "take_profit": (
+                    str(action.take_profit) if action.take_profit is not None else None
+                ),
+                "stop_loss": (
+                    str(action.stop_loss) if action.stop_loss is not None else None
+                ),
+                "plan_hash": plan_hash,
+                "status": "ACTIVE",
+                "updated_at": time.time(),
+            }
+            self._save()
+            return dict(previous) if previous else None
+
+    def set_signal_status(self, signal_id: int, status: str) -> None:
+        with self._lock:
+            signal = self._data["signals"].get(str(signal_id))
+            if signal is None:
+                return
+            signal.update(status=status, updated_at=time.time())
+            self._save()
+
+    def set_symbol_signals_status(self, symbol: str, status: str) -> None:
+        changed = False
+        with self._lock:
+            now = time.time()
+            for signal in self._data["signals"].values():
+                if signal["symbol"] == symbol and signal["status"] in {
+                    "ACTIVE",
+                    "PARTIAL",
+                }:
+                    signal.update(status=status, updated_at=now)
+                    changed = True
+            if changed:
+                self._save()
+
+    def add_order(
+        self,
+        local_id: str,
+        signal_id: int | None,
+        symbol: str,
+        kind: str,
+        gate_order_id: str | int | None,
+    ) -> None:
+        now = time.time()
+        with self._lock:
+            previous = self._data["orders"].get(local_id)
+            self._data["orders"][local_id] = {
+                "local_id": local_id,
+                "signal_id": signal_id,
+                "symbol": symbol,
+                "kind": kind,
+                "gate_order_id": (
+                    str(gate_order_id) if gate_order_id is not None else None
+                ),
+                "status": "OPEN",
+                "created_at": previous["created_at"] if previous else now,
+                "updated_at": now,
+            }
+            self._save()
+
+    def open_orders(
+        self,
+        *,
+        signal_id: int | None = None,
+        symbols: Iterable[str] | None = None,
+        kinds: Iterable[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        symbol_set = set(symbols) if symbols else None
+        kind_set = set(kinds) if kinds else None
+        with self._lock:
+            return [
+                dict(order)
+                for order in self._data["orders"].values()
+                if order["status"] == "OPEN"
+                and (signal_id is None or order["signal_id"] == signal_id)
+                and (symbol_set is None or order["symbol"] in symbol_set)
+                and (kind_set is None or order["kind"] in kind_set)
+            ]
+
+    def close_order(self, local_id: str, status: str = "CANCELLED") -> None:
+        with self._lock:
+            order = self._data["orders"].get(local_id)
+            if order is None:
+                return
+            order.update(status=status, updated_at=time.time())
+            self._save()
+
+    def is_recent_action(self, fingerprint: str, window_seconds: int) -> bool:
+        cutoff = time.time() - window_seconds
+        with self._lock:
+            executed_at = self._data["action_dedup"].get(fingerprint)
+            if executed_at is None:
+                return False
+            if executed_at >= cutoff:
+                return True
+            del self._data["action_dedup"][fingerprint]
+            self._save()
+            return False
+
+    def remember_action(self, fingerprint: str) -> None:
+        with self._lock:
+            self._data["action_dedup"][fingerprint] = time.time()
+            self._save()
+
+
+def action_json(action: Action) -> str:
+    def default(value: Any) -> str:
+        return value.value if hasattr(value, "value") else str(value)
+
+    return json.dumps(asdict(action), default=default, sort_keys=True, ensure_ascii=False)
