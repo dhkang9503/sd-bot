@@ -111,17 +111,28 @@ jobs:
           sudo systemctl daemon-reload
           sudo systemctl enable sd-bot.service
           sudo systemctl reset-failed sd-bot.service || true
-          sudo systemctl restart sd-bot.service
 
-          sleep 15
-          sudo systemctl is-active --quiet sd-bot.service
-          restarts="$(sudo systemctl show sd-bot.service --property=NRestarts --value)"
-          if [ "${restarts:-0}" -ne 0 ]; then
-            echo "sd-bot.service restarted unexpectedly: $restarts"
-            sudo journalctl -u sd-bot.service --no-pager -n 100
+          show_service_diagnostics() {
+            sudo systemctl --no-pager --full status sd-bot.service || true
+            sudo journalctl -u sd-bot.service --no-pager -n 100 || true
+          }
+
+          if ! sudo systemctl restart sd-bot.service; then
+            show_service_diagnostics
             exit 1
           fi
 
-          sudo systemctl --no-pager --full status sd-bot.service
-          sudo journalctl -u sd-bot.service --no-pager -n 50
+          sleep 15
+          if ! sudo systemctl is-active --quiet sd-bot.service; then
+            show_service_diagnostics
+            exit 1
+          fi
+          restarts="$(sudo systemctl show sd-bot.service --property=NRestarts --value)"
+          if [ "${restarts:-0}" -ne 0 ]; then
+            echo "sd-bot.service restarted unexpectedly: $restarts"
+            show_service_diagnostics
+            exit 1
+          fi
+
+          show_service_diagnostics
           REMOTE
