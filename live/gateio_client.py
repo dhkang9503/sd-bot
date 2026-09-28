@@ -196,6 +196,36 @@ class GateIOClient:
         )
         return dict(data)
 
+    async def get_open_futures_orders(self, symbol: str) -> list[dict[str, Any]]:
+        data = await self._request(
+            "GET",
+            f"/futures/{self.settle}/orders",
+            params={
+                "contract": gate_contract(symbol),
+                "status": "open",
+                "limit": 100,
+            },
+            private=True,
+        )
+        if not isinstance(data, list):
+            raise RuntimeError("Gate open futures orders response is not a list")
+        return [dict(order) for order in data]
+
+    async def get_open_price_orders(self, symbol: str) -> list[dict[str, Any]]:
+        data = await self._request(
+            "GET",
+            f"/futures/{self.settle}/price_orders",
+            params={
+                "contract": gate_contract(symbol),
+                "status": "open",
+                "limit": 100,
+            },
+            private=True,
+        )
+        if not isinstance(data, list):
+            raise RuntimeError("Gate open price orders response is not a list")
+        return [dict(order) for order in data]
+
     async def create_futures_order(
         self,
         *,

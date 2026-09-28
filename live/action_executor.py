@@ -39,6 +39,14 @@ class Gateway(Protocol):
 
     async def get_position(self, symbol: str) -> dict[str, Any]: ...
 
+    async def get_open_futures_orders(
+        self, symbol: str
+    ) -> list[dict[str, Any]]: ...
+
+    async def get_open_price_orders(
+        self, symbol: str
+    ) -> list[dict[str, Any]]: ...
+
     async def create_futures_order(self, **kwargs: Any) -> dict[str, Any]: ...
 
     async def cancel_futures_order(self, order_id: str) -> Any: ...
@@ -69,6 +77,15 @@ def _decimal_field(record: dict[str, Any], name: str) -> Decimal:
     return Decimal(str(record.get(name) or "0"))
 
 
+def _order_ids(orders: list[dict[str, Any]]) -> set[str]:
+    result: set[str] = set()
+    for order in orders:
+        order_id = order.get("id_string") or order.get("id")
+        if order_id is not None:
+            result.add(str(order_id))
+    return result
+
+
 def _round_price(price: Decimal, step: Decimal) -> Decimal:
     if step <= 0:
         return price
@@ -96,9 +113,52 @@ class ActionExecutor:
     async def execute_many(self, actions: tuple[Action, ...]) -> list[ExecutionResult]:
         results: list[ExecutionResult] = []
         async with self._lock:
+            should_reconcile = self.config.live_trading and any(
+                action.type not in {ActionType.NOOP, ActionType.REVIEW_REQUIRED}
+                for action in actions
+            )
+            if should_reconcile:
+                await self._reconcile_exchange_state()
             for action in actions:
                 results.append(await self._execute_locked(action))
         return results
+
+    async def _reconcile_exchange_state(self) -> None:
+        async def load_symbol(
+            symbol: str,
+        ) -> tuple[str, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+            position, futures_orders, price_orders = await asyncio.gather(
+                self.gateway.get_position(symbol),
+                self.gateway.get_open_futures_orders(symbol),
+                self.gateway.get_open_price_orders(symbol),
+            )
+            return symbol, position, futures_orders, price_orders
+
+        snapshots = await asyncio.gather(
+            *(load_symbol(symbol) for symbol in SUPPORTED_SYMBOLS)
+        )
+        positions: dict[str, dict[str, Any]] = {}
+        open_futures_order_ids: set[str] = set()
+        open_price_order_ids: set[str] = set()
+        for symbol, position, futures_orders, price_orders in snapshots:
+            positions[symbol] = position
+            open_futures_order_ids.update(_order_ids(futures_orders))
+            open_price_order_ids.update(_order_ids(price_orders))
+
+        summary = self.state.reconcile_exchange(
+            positions=positions,
+            open_futures_order_ids=open_futures_order_ids,
+            open_price_order_ids=open_price_order_ids,
+        )
+        LOGGER.info(
+            "exchange state reconciled positions=%s open_futures_orders=%s "
+            "open_price_orders=%s finished_orders=%s closed_signals=%s",
+            {symbol: position.get("size", "0") for symbol, position in positions.items()},
+            len(open_futures_order_ids),
+            len(open_price_order_ids),
+            summary["finished_orders"],
+            summary["closed_signals"],
+        )
 
     async def _execute_locked(self, action: Action) -> ExecutionResult:
         if action.type is ActionType.NOOP:

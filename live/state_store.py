@@ -7,8 +7,9 @@ import os
 import threading
 import time
 from dataclasses import asdict
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from .trading_message_parser import Action
 
@@ -19,7 +20,9 @@ def _empty_state() -> dict[str, Any]:
         "events": {},
         "signals": {},
         "orders": {},
+        "positions": {},
         "action_dedup": {},
+        "last_reconciled_at": None,
     }
 
 
@@ -42,7 +45,11 @@ class StateStore:
             raise RuntimeError(f"cannot read trading state JSON: {self.path}") from exc
         if not isinstance(data, dict) or data.get("version") != 1:
             raise RuntimeError(f"unsupported trading state format: {self.path}")
-        for key in ("events", "signals", "orders", "action_dedup"):
+        # Version 1 files created before exchange reconciliation do not have
+        # these fields. Add them in memory and persist them on the next change.
+        data.setdefault("positions", {})
+        data.setdefault("last_reconciled_at", None)
+        for key in ("events", "signals", "orders", "positions", "action_dedup"):
             if not isinstance(data.get(key), dict):
                 raise RuntimeError(f"invalid trading state section: {key}")
         return data
@@ -261,6 +268,88 @@ class StateStore:
                 return
             order.update(status=status, updated_at=time.time())
             self._save()
+
+    def reconcile_exchange(
+        self,
+        *,
+        positions: Mapping[str, Mapping[str, Any]],
+        open_futures_order_ids: Iterable[str],
+        open_price_order_ids: Iterable[str],
+    ) -> dict[str, int]:
+        """Apply one atomic snapshot of Gate positions and open bot orders."""
+
+        now = time.time()
+        futures_ids = {str(order_id) for order_id in open_futures_order_ids}
+        price_ids = {str(order_id) for order_id in open_price_order_ids}
+        position_fields = (
+            "contract",
+            "size",
+            "value",
+            "entry_price",
+            "mark_price",
+            "unrealised_pnl",
+            "realised_pnl",
+            "leverage",
+            "liq_price",
+            "liquidation_price",
+            "margin",
+            "initial_margin",
+            "maintenance_margin",
+            "pending_orders",
+            "mode",
+            "pos_margin_mode",
+        )
+        finished_orders = 0
+        closed_signals = 0
+
+        with self._lock:
+            for symbol, position in positions.items():
+                snapshot = {
+                    field: position.get(field)
+                    for field in position_fields
+                    if field in position
+                }
+                snapshot["updated_at"] = now
+                self._data["positions"][symbol] = snapshot
+
+            for order in self._data["orders"].values():
+                if order["status"] != "OPEN" or not order.get("gate_order_id"):
+                    continue
+                open_ids = (
+                    price_ids if order["kind"] in {"STOP", "TP"} else futures_ids
+                )
+                if str(order["gate_order_id"]) not in open_ids:
+                    order.update(status="FINISHED", updated_at=now)
+                    finished_orders += 1
+
+            for signal in self._data["signals"].values():
+                if signal["status"] not in {"ACTIVE", "PARTIAL"}:
+                    continue
+                symbol = str(signal["symbol"])
+                position = positions.get(symbol, {})
+                try:
+                    position_size = Decimal(str(position.get("size") or "0"))
+                except InvalidOperation as exc:
+                    raise RuntimeError(
+                        f"invalid Gate position size for {symbol}: {position.get('size')}"
+                    ) from exc
+                has_open_entry = any(
+                    order["status"] == "OPEN"
+                    and order["kind"] == "ENTRY"
+                    and order["signal_id"] == signal["signal_id"]
+                    for order in self._data["orders"].values()
+                )
+                if position_size == 0 and not has_open_entry:
+                    signal.update(status="CLOSED", updated_at=now)
+                    closed_signals += 1
+
+            self._data["last_reconciled_at"] = now
+            self._save()
+
+        return {
+            "finished_orders": finished_orders,
+            "closed_signals": closed_signals,
+        }
 
     def is_recent_action(self, fingerprint: str, window_seconds: int) -> bool:
         cutoff = time.time() - window_seconds

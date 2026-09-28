@@ -34,6 +34,14 @@ class FakeGate:
             "BTCUSDT": {"size": "0", "entry_price": "0", "mark_price": "80000"},
             "ETHUSDT": {"size": "0", "entry_price": "0", "mark_price": "2000"},
         }
+        self.open_futures_orders: dict[str, dict[str, dict[str, Any]]] = {
+            "BTCUSDT": {},
+            "ETHUSDT": {},
+        }
+        self.open_price_orders: dict[str, dict[str, dict[str, Any]]] = {
+            "BTCUSDT": {},
+            "ETHUSDT": {},
+        }
 
     async def get_contract(self, symbol: str) -> ContractSpec:
         return ContractSpec(
@@ -56,6 +64,12 @@ class FakeGate:
     async def get_position(self, symbol: str) -> dict[str, Any]:
         return dict(self.positions[symbol])
 
+    async def get_open_futures_orders(self, symbol: str) -> list[dict[str, Any]]:
+        return [dict(order) for order in self.open_futures_orders[symbol].values()]
+
+    async def get_open_price_orders(self, symbol: str) -> list[dict[str, Any]]:
+        return [dict(order) for order in self.open_price_orders[symbol].values()]
+
     async def create_futures_order(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("create_futures_order", dict(kwargs)))
         if kwargs["price"] == 0:
@@ -68,19 +82,26 @@ class FakeGate:
             self.positions[symbol]["size"] = str(new_size)
         result = {"id": str(self.next_id)}
         self.next_id += 1
+        if kwargs["price"] != 0:
+            self.open_futures_orders[kwargs["symbol"]][result["id"]] = dict(result)
         return result
 
     async def cancel_futures_order(self, order_id: str):
         self.calls.append(("cancel_futures_order", {"order_id": order_id}))
+        for orders in self.open_futures_orders.values():
+            orders.pop(str(order_id), None)
 
     async def create_price_order(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("create_price_order", dict(kwargs)))
         result = {"id": str(self.next_id)}
         self.next_id += 1
+        self.open_price_orders[kwargs["symbol"]][result["id"]] = dict(result)
         return result
 
     async def cancel_price_order(self, order_id: str):
         self.calls.append(("cancel_price_order", {"order_id": order_id}))
+        for orders in self.open_price_orders.values():
+            orders.pop(str(order_id), None)
 
 
 class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
@@ -172,6 +193,31 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("executed", result[0].status)
         self.assertEqual("BTCUSDT", self.state.active_signal_for_symbol("BTCUSDT")["symbol"])
         self.assertEqual("ETHUSDT", self.state.active_signal_for_symbol("ETHUSDT")["symbol"])
+
+    async def test_reconciliation_closes_finished_signal_before_new_entry(self):
+        await self.executor.execute_many(parse_record(MESSAGES[41]))
+        old_order_ids = {
+            order["local_id"]
+            for order in self.state.open_orders(signal_id=41, kinds=("ENTRY",))
+        }
+
+        # Simulate Gate reporting that every entry order is finished and the
+        # position has already been closed by an attached TP/SL.
+        self.gate.open_futures_orders["BTCUSDT"].clear()
+        result = await self.executor.execute_many(parse_record(MESSAGES[27]))
+
+        self.assertEqual("executed", result[0].status)
+        self.assertEqual("CLOSED", self.state.get_signal(41)["status"])
+        self.assertEqual("ACTIVE", self.state.get_signal(27)["status"])
+        stored = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual("0", stored["positions"]["BTCUSDT"]["size"])
+        self.assertIsNotNone(stored["last_reconciled_at"])
+        self.assertTrue(
+            all(
+                stored["orders"][order_id]["status"] == "FINISHED"
+                for order_id in old_order_ids
+            )
+        )
 
     async def test_real_entry_is_rejected_when_four_percent_reserve_would_be_used(self):
         self.gate.account["available"] = "519.99"
