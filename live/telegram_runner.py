@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from datetime import datetime
 from pathlib import Path
@@ -82,6 +83,11 @@ class TelegramTradingRunner:
             return
 
         try:
+            LOGGER.info(
+                "message=%s raw_text=%s",
+                message.id,
+                json.dumps(text, ensure_ascii=False),
+            )
             actions = parse_message(
                 text,
                 message_id=message.id,
