@@ -102,6 +102,19 @@ class EntryMessageTests(unittest.TestCase):
 
 
 class CloseMessageTests(unittest.TestCase):
+    def test_message_1229_partial_close_and_breakeven(self):
+        actions = parse_record({"id": 1229, "text": "비트 반익반본 ㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱ"})
+        self.assertEqual(
+            [ActionType.CLOSE_MARKET, ActionType.SET_STOP],
+            [action.type for action in actions],
+        )
+        self.assertEqual(Decimal("0.5"), actions[0].fraction)
+        self.assertEqual(PriceMode.BREAKEVEN, actions[1].price_mode)
+        for action in actions:
+            self.assertEqual(("BTCUSDT",), action.symbols)
+            self.assertEqual(TargetKind.SYMBOLS, action.target)
+            self.assertEqual(1229, action.source_message_id)
+
     def test_real_full_close_messages(self):
         cases = {
             20: (("ETHUSDT",), Decimal("1"), 19),
