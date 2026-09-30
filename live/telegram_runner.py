@@ -87,6 +87,11 @@ class TelegramTradingRunner:
                 message_id=message.id,
                 reply_to_message_id=message.reply_to_msg_id,
             )
+            LOGGER.info(
+                "message=%s parsed_actions=%s",
+                message.id,
+                "[" + ",".join(action_json(action) for action in actions) + "]",
+            )
             await self._hydrate_reply_signal(actions)
             results = await self.executor.execute_many(actions)
             self.state.finish_event(event_key)
