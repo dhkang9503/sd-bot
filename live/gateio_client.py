@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import time
 from dataclasses import dataclass
 from decimal import Decimal
@@ -12,6 +13,9 @@ from typing import Any, Mapping
 from urllib.parse import urlencode
 
 import aiohttp
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class GateIOError(RuntimeError):
@@ -130,6 +134,17 @@ class GateIOClient:
                 data = json.loads(raw) if raw else None
             except json.JSONDecodeError:
                 data = raw
+            if method.upper() == "GET" and path.startswith(
+                f"/futures/{self.settle}/positions/"
+            ):
+                LOGGER.info(
+                    "Gate position response method=%s path=%s status=%s response_type=%s body=%s",
+                    method.upper(),
+                    path,
+                    response.status,
+                    type(data).__name__,
+                    json.dumps(raw, ensure_ascii=False),
+                )
             if response.status >= 400:
                 label = data.get("label", "UNKNOWN") if isinstance(data, dict) else "UNKNOWN"
                 detail = data.get("message", raw) if isinstance(data, dict) else raw
