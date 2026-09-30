@@ -266,6 +266,40 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("CLOSED", self.state.get_signal(814)["status"])
         self.assertEqual("executed", result[0].status)
 
+    async def test_message_1229_halves_btc_then_sets_breakeven_without_touching_eth(self):
+        self.gate.positions["BTCUSDT"] = {
+            "size": "10", "entry_price": "80000", "mark_price": "81000",
+        }
+        self.gate.positions["ETHUSDT"] = {
+            "size": "20", "entry_price": "2000", "mark_price": "2100",
+        }
+        actions = parse_record({"id": 1229, "text": "비트 반익반본 ㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱ"})
+
+        results = await self.executor.execute_many(actions)
+
+        mutations = [
+            (name, data) for name, data in self.gate.calls
+            if name in {"create_futures_order", "create_price_order"}
+        ]
+        self.assertEqual(
+            ["create_futures_order", "create_price_order"],
+            [name for name, _ in mutations],
+        )
+        market_order, trigger = [data for _, data in mutations]
+        self.assertEqual("BTCUSDT", market_order["symbol"])
+        self.assertEqual(-5, market_order["size"])
+        self.assertEqual(Decimal("0"), market_order["price"])
+        self.assertEqual("ioc", market_order["tif"])
+        self.assertTrue(market_order["reduce_only"])
+        self.assertFalse(market_order["close"])
+        self.assertEqual("BTCUSDT", trigger["symbol"])
+        self.assertEqual(Decimal("5"), trigger["position_size"])
+        self.assertEqual(Decimal("80000"), trigger["trigger_price"])
+        self.assertEqual(2, trigger["rule"])
+        self.assertEqual("5", self.gate.positions["BTCUSDT"]["size"])
+        self.assertEqual("20", self.gate.positions["ETHUSDT"]["size"])
+        self.assertEqual(["executed", "executed"], [result.status for result in results])
+
     async def test_real_partial_take_profit_then_moves_stop_to_breakeven(self):
         await self.executor.execute_many(parse_record(MESSAGES[1068]))
         self.gate.positions["BTCUSDT"] = {
