@@ -4,12 +4,14 @@ import json
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 from live.trading_message_parser import (
     ActionType,
     PriceMode,
     Side,
     TargetKind,
+    parse_message,
     parse_record,
 )
 
@@ -262,7 +264,7 @@ class CancelAndControlMessageTests(unittest.TestCase):
 
     def test_real_trade_status_and_edit_notices_are_noop(self):
         for message_id in (
-            3, 58, 98, 315, 424, 426, 494, 495, 626, 909, 943, 976, 1112,
+            3, 58, 98, 315, 424, 426, 494, 495, 626, 909, 943, 976,
             1219,
         ):
             with self.subTest(message_id=message_id):
@@ -271,11 +273,29 @@ class CancelAndControlMessageTests(unittest.TestCase):
                 self.assertEqual(ActionType.NOOP, actions[0].type)
 
     def test_real_unsupported_asset_trades_require_review(self):
-        for message_id in (964, 1074, 1104, 1127, 1139, 1141, 1158, 1159, 1161, 1169, 1207):
+        for message_id in (964, 1159):
             with self.subTest(message_id=message_id):
                 actions = actions_for(message_id)
                 self.assertEqual(1, len(actions))
                 self.assertEqual(ActionType.REVIEW_REQUIRED, actions[0].type)
+
+    def test_excluded_real_messages_produce_no_actions(self):
+        for message_id in (1074, 1104, 1112, 1127, 1139, 1141, 1158, 1161, 1169, 1207):
+            with self.subTest(message_id=message_id):
+                self.assertEqual((), actions_for(message_id))
+
+    def test_excluded_keyword_bypasses_trading_parser_for_all_message_types(self):
+        for word in ("조쿠", "좆쿠"):
+            for text in (
+                f"{word} 비트 시장가익절",
+                f"{word}\nETH USDT -롱 10배\n1차 2695~2725 10%\n익절가 대기",
+                f"{MESSAGES[41]['text']}\n{word}",
+            ):
+                with self.subTest(text=text), patch(
+                    "live.trading_message_parser.normalize_text"
+                ) as normalize:
+                    self.assertEqual((), parse_message(text, message_id=1246))
+                    normalize.assert_not_called()
 
 
 if __name__ == "__main__":

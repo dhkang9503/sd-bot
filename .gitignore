@@ -5,3 +5,4 @@ __pycache__/
 *.py[cod]
 live/trading_state.json
 live/.trading_state.json.*.tmp
+recover_msg.txt

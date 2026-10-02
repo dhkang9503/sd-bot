@@ -93,6 +93,11 @@ UNSUPPORTED_ASSET_RE = re.compile(
 PRICE_TOKEN_RE = re.compile(r"(?<![\w.])(?P<number>\d[\d,.]*)(?P<unit>[Kk$])?")
 
 
+def ignored_message_keyword(text: str) -> str | None:
+    """Match excluded authors in raw text, before any trading interpretation."""
+    return next((word for word in ("조쿠", "좆쿠") if word in text), None)
+
+
 def normalize_text(text: str) -> str:
     normalized = unicodedata.normalize("NFKC", text or "")
     normalized = normalized.replace("\u200b", "").replace("\ufeff", "")
@@ -388,6 +393,9 @@ def parse_message(
     Empty ``symbols`` with ``TargetKind.ALL_ACTIVE`` means every active,
     bot-owned BTC/ETH position.  Execution must never include manual positions.
     """
+
+    if ignored_message_keyword(text):
+        return ()
 
     normalized = normalize_text(text)
     supported_entry = _parse_supported_entry(normalized, message_id)

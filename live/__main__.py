@@ -7,8 +7,9 @@ import logging
 from decimal import Decimal
 
 from .action_executor import ActionExecutor, ExecutionConfig
-from .config import Settings
+from .config import PROJECT_ROOT, Settings
 from .gateio_client import GateIOClient
+from .recovery import recover_startup_message
 from .state_store import StateStore
 from .telegram_runner import TelegramTradingRunner
 
@@ -93,6 +94,7 @@ async def async_main() -> None:
     )
     try:
         await log_startup_account(settings, gateway, logger)
+        await recover_startup_message(PROJECT_ROOT / "recover_msg.txt", executor)
         await runner.run()
     finally:
         await runner.close()

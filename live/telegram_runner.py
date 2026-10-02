@@ -13,7 +13,9 @@ from telethon import TelegramClient, events
 
 from .action_executor import ActionExecutor
 from .state_store import StateStore, action_json
-from .trading_message_parser import ActionType, TargetKind, parse_message
+from .trading_message_parser import (
+    ActionType, TargetKind, ignored_message_keyword, parse_message,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -103,6 +105,15 @@ class TelegramTradingRunner:
                 message.id,
                 json.dumps(text, ensure_ascii=False),
             )
+            keyword = ignored_message_keyword(text)
+            if keyword:
+                self.state.finish_event(event_key)
+                LOGGER.info(
+                    "message=%s skipped reason=EXCLUDED_KEYWORD keyword=%s",
+                    message.id,
+                    keyword,
+                )
+                return
             actions = parse_message(
                 text,
                 message_id=message.id,

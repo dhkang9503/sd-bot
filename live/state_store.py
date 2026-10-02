@@ -142,6 +142,30 @@ class StateStore:
                 return None
             return dict(max(matches, key=lambda signal: signal["updated_at"]))
 
+    def matching_entry_signal(self, action: Action) -> dict[str, Any] | None:
+        """Find the original message identity for a recovered entry plan.
+
+        Execution weights may have changed after the original message. Match
+        its symbol, direction, leverage and step prices, independent of weights.
+        """
+        if len(action.symbols) != 1 or action.side is None:
+            return None
+        prices = sorted((leg.step, leg.low, leg.high) for leg in action.entries)
+        with self._lock:
+            matches = []
+            for signal in self._data["signals"].values():
+                if (signal["symbol"] != action.symbols[0]
+                        or signal["side"] != action.side.value
+                        or signal["leverage"] != action.leverage):
+                    continue
+                stored_prices = sorted(
+                    (leg["step"], Decimal(leg["low"]), Decimal(leg["high"]))
+                    for leg in signal["entries"]
+                )
+                if stored_prices == prices:
+                    matches.append(signal)
+            return dict(max(matches, key=lambda signal: signal["updated_at"])) if matches else None
+
     def active_signals(self) -> list[dict[str, Any]]:
         with self._lock:
             return [
