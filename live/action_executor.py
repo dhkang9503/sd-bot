@@ -237,14 +237,12 @@ class ActionExecutor:
                 f"{self.config.max_leverage}"
             )
         source_action = action
-        first_leg_inner_split = _is_five_equal_entry_plan(source_action)
         action = _execution_entry_plan(action)
         LOGGER.info(
-            "entry weights signal=%s source_weights=%s execution_weights=%s first_leg_inner_split=%s",
+            "entry weights signal=%s source_weights=%s execution_weights=%s",
             action.signal_id,
             {leg.step: str(leg.weight_pct) for leg in source_action.entries},
             {leg.step: str(leg.weight_pct) for leg in action.entries},
-            first_leg_inner_split,
         )
         requested_allocation = sum(
             (leg.weight_pct for leg in action.entries), Decimal("0")
@@ -253,10 +251,6 @@ class ActionExecutor:
             raise ExecutionRejected("entry weights exceed 100%")
 
         plan_json = action_json(action)
-        if first_leg_inner_split:
-            # The same effective weights can originate from unequal source
-            # weights, which must retain the regular grid placement policy.
-            plan_json += "|FIRST_LEG_INNER_SPLIT"
         plan_hash = hashlib.sha256(plan_json.encode("utf-8")).hexdigest()
         previous = self.state.get_signal(action.signal_id)
         if previous and previous["plan_hash"] == plan_hash and previous["status"] == "ACTIVE":
@@ -350,7 +344,6 @@ class ActionExecutor:
 
         order_count = await self._place_entry_grid(
             action, spec, plan_hash, usable_capital,
-            first_leg_inner_split=first_leg_inner_split,
         )
         if order_count == 0:
             raise ExecutionRejected(
@@ -370,8 +363,6 @@ class ActionExecutor:
         spec: ContractSpec,
         plan_hash: str,
         usable_capital: Decimal,
-        *,
-        first_leg_inner_split: bool = False,
     ) -> int:
         assert action.signal_id is not None
         assert action.leverage is not None
@@ -381,22 +372,7 @@ class ActionExecutor:
         placed = 0
 
         for leg in action.entries:
-            if first_leg_inner_split and leg.step == 1:
-                bottom, top = sorted((leg.low, leg.high))
-                distance = (top - bottom) / Decimal("3")
-                # Keep the two interior prices of a four-point grid, with half
-                # the leg's allocation on each. Preserve both orders even if
-                # tick-size rounding makes their prices identical.
-                prices = tuple(
-                    _round_price(bottom + distance * index, spec.price_step)
-                    for index in (1, 2)
-                )
-                LOGGER.info(
-                    "entry first leg inner split signal=%s prices=%s weight_pct=%s",
-                    action.signal_id, [str(price) for price in prices], leg.weight_pct,
-                )
-            else:
-                prices = _grid(leg.low, leg.high, self.config.grid_points, spec.price_step)
+            prices = _grid(leg.low, leg.high, self.config.grid_points, spec.price_step)
             leg_notional = (
                 usable_capital
                 * leg.weight_pct

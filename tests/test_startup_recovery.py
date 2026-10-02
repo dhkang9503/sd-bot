@@ -60,20 +60,20 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(self.path.exists())
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
-        self.assertEqual(18, len(orders))
+        self.assertEqual(20, len(orders))
         self.assertTrue(all(order["symbol"] == "BTCUSDT" for order in orders))
         self.assertTrue(all(order["price"] > 0 and not order["reduce_only"] for order in orders))
         self.assertTrue(all(order["margin_mode"] == "cross" for order in orders))
-        self.assertEqual([Decimal("85633.3"), Decimal("86066.7")],
-                         [order["price"] for order in orders[:2]])
+        self.assertEqual([Decimal("85200"), Decimal("85633.3"), Decimal("86066.7"), Decimal("86500")],
+                         [order["price"] for order in orders[:4]])
         self.assertEqual(Decimal("79600"), orders[-1]["price"])
         signal = self.state.active_signals()[0]
         self.assertLess(signal["signal_id"], 0)
         self.assertEqual(["20", "25", "20", "20", "15"],
                          [leg["weight_pct"] for leg in signal["entries"]])
         for index, weight in enumerate((20, 25, 20, 20, 15)):
-            leg_orders = orders[:2] if index == 0 else orders[2 + (index - 1) * 4:2 + index * 4]
-            point_count = 2 if index == 0 else 4
+            leg_orders = orders[index * 4:(index + 1) * 4]
+            point_count = 4
             for order in leg_orders:
                 expected = int(Decimal("960") * Decimal(weight) / 100 * 10 / point_count
                                / (order["price"] * Decimal("0.0001")))
@@ -81,7 +81,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
         # No file remains to execute again on another startup.
         await recover_startup_message(self.path, self.executor)
-        self.assertEqual(18, len([c for c in self.gate.calls if c[0] == "create_futures_order"]))
+        self.assertEqual(20, len([c for c in self.gate.calls if c[0] == "create_futures_order"]))
 
     async def test_externally_closed_previous_signal_is_reconciled_before_recovery(self):
         text = RECOVERY_TEXT.strip('"').replace("**", "").replace("\\~", "~")
@@ -91,7 +91,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await recover_startup_message(self.path, self.executor)
         self.assertEqual("ACTIVE", self.state.get_signal(1245)["status"])
         self.assertFalse(self.path.exists())
-        self.assertEqual(18, len(self.state.open_orders(kinds=("ENTRY",))))
+        self.assertEqual(20, len(self.state.open_orders(kinds=("ENTRY",))))
         self.assertTrue(all(order["signal_id"] == 1245 for order in self.state.open_orders()))
         # A subsequent reply to the original Telegram entry still cancels the
         # recovered grid instead of leaving those pending orders behind.
@@ -99,7 +99,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.executor.execute_many(parse_message(
             "비트 시장가익절", message_id=1247, reply_to_message_id=1245
         ))
-        self.assertEqual(18, len([c for c in self.gate.calls if c[0] == "cancel_futures_order"]))
+        self.assertEqual(20, len([c for c in self.gate.calls if c[0] == "cancel_futures_order"]))
         self.assertEqual({}, self.gate.open_futures_orders["BTCUSDT"])
 
     async def test_recovery_reuses_already_closed_matching_signal_id(self):
@@ -176,7 +176,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
             await recover_startup_message(self.path, restarted)
         self.assertFalse(self.path.exists())
         self.assertEqual(signal_id, reloaded.active_signals()[0]["signal_id"])
-        self.assertEqual(18, len([c for c in self.gate.calls if c[0] == "create_futures_order"]))
+        self.assertEqual(20, len([c for c in self.gate.calls if c[0] == "create_futures_order"]))
         self.assertEqual([], [c for c in self.gate.calls if c[0] == "cancel_futures_order"])
 
     async def test_main_checks_once_before_listener_and_does_not_poll_later_file(self):
@@ -195,7 +195,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
         async def listen():
             self.assertFalse(self.path.exists())
-            self.assertEqual(18, len(self.state.open_orders(kinds=("ENTRY",))))
+            self.assertEqual(20, len(self.state.open_orders(kinds=("ENTRY",))))
             self.write_message("created while listener is running")
 
         runner = SimpleNamespace(run=AsyncMock(side_effect=listen), close=AsyncMock())

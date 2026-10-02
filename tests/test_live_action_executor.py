@@ -161,7 +161,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("BTCUSDT", reloaded.get_signal(41)["symbol"])
         reloaded.close()
 
-    async def test_real_five_equal_entry_splits_first_leg_at_inner_prices(self):
+    async def test_real_five_equal_entry_splits_every_leg_on_configured_grid(self):
         executor = ActionExecutor(
             self.gate,
             self.state,
@@ -179,14 +179,14 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         await executor.execute_many(parse_record(MESSAGES[1068]))
 
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
-        self.assertEqual(18, len(orders))
-        self.assertEqual([Decimal("80000"), Decimal("80600")],
-                         [order["price"] for order in orders[:2]])
-        # Each first-leg order uses $1,000 × 96% × 10% × 10x = $960 notional.
-        self.assertEqual([120, 119], [order["size"] for order in orders[:2]])
+        self.assertEqual(20, len(orders))
+        self.assertEqual([Decimal("79400"), Decimal("80000"), Decimal("80600"), Decimal("81200")],
+                         [order["price"] for order in orders[:4]])
+        # Each first-leg order uses $1,000 × 96% × 5% × 10x = $480 notional.
+        self.assertEqual([60, 60, 59, 59], [order["size"] for order in orders[:4]])
         self.assertEqual(
             [Decimal("78000"), Decimal("78266.7"), Decimal("78533.3"), Decimal("78800")],
-            [order["price"] for order in orders[2:6]],
+            [order["price"] for order in orders[4:8]],
         )
         self.assertEqual("1000", self.state.get_signal(1068)["account_total_at_entry"])
         self.assertEqual("960", self.state.get_signal(1068)["planned_margin"])
@@ -207,33 +207,24 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual("executed", result[0].status)
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
-        self.assertEqual(18, len(orders))
-        # First leg uses its two inner prices; remaining legs split four ways.
+        self.assertEqual(20, len(orders))
+        # Every leg splits four ways, using the adjusted allocation for that step.
         prices = [
             Decimal("79000"), Decimal("79666.7"),
             Decimal("80333.3"), Decimal("81000"),
         ]
         expected_weights = [20, 25, 20, 20, 15]
-        self.assertEqual([Decimal("79666.7"), Decimal("80333.3")],
-                         [order["price"] for order in orders[:2]])
-        self.assertEqual([120, 119], [order["size"] for order in orders[:2]])
-        self.assertIn("l1g0", orders[0]["text"])
-        self.assertIn("l1g1", orders[1]["text"])
         for index, weight in enumerate(expected_weights):
-            if index == 0:
-                continue
+            leg_orders = orders[index * 4:(index + 1) * 4]
             expected_sizes = [
-                int(
-                    Decimal("960") * Decimal(weight) / 100 * 10 / 4
-                    / (price * Decimal("0.0001"))
-                )
+                int(Decimal("960") * Decimal(weight) / 100 * 10 / 4
+                    / (price * Decimal("0.0001")))
                 for price in prices
             ]
-            self.assertEqual(
-                expected_sizes,
-                [order["size"] for order in orders[2 + (index - 1) * 4:2 + index * 4]],
-            )
-            self.assertEqual(prices, [order["price"] for order in orders[2 + (index - 1) * 4:2 + index * 4]])
+            self.assertEqual(expected_sizes, [order["size"] for order in leg_orders])
+            self.assertEqual(prices, [order["price"] for order in leg_orders])
+            self.assertTrue(all(f"l{index + 1}g{point}" in order["text"]
+                                for point, order in enumerate(leg_orders)))
         signal = self.state.get_signal(2000)
         self.assertEqual(
             [str(weight) for weight in expected_weights],
@@ -311,7 +302,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
             {leg.step: leg.weight_pct for leg in effective.entries},
         )
 
-    async def test_first_inner_split_applies_to_btc_eth_long_and_short(self):
+    async def test_configured_grid_applies_to_btc_eth_long_and_short(self):
         original = self.five_leg_actions()[0]
         for symbol in ("BTCUSDT", "ETHUSDT"):
             for side in (Side.LONG, Side.SHORT):
@@ -326,18 +317,18 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                         ))
                     await ActionExecutor(gate, state, self.executor.config).execute_many((action,))
                     orders = [data for name, data in gate.calls if name == "create_futures_order"]
-                    self.assertEqual(18, len(orders))
-                    expected_prices = ([Decimal("79666.7"), Decimal("80333.3")]
+                    self.assertEqual(20, len(orders))
+                    expected_prices = ([Decimal("79000"), Decimal("79666.7"), Decimal("80333.3"), Decimal("81000")]
                                        if symbol == "BTCUSDT" else
-                                       [Decimal("1966.7"), Decimal("2033.3")])
-                    self.assertEqual(expected_prices, [order["price"] for order in orders[:2]])
+                                       [Decimal("1900"), Decimal("1966.7"), Decimal("2033.3"), Decimal("2100")])
+                    self.assertEqual(expected_prices, [order["price"] for order in orders[:4]])
                     multiplier = Decimal("0.0001") if symbol == "BTCUSDT" else Decimal("0.01")
-                    for order in orders[:2]:
-                        expected = int(Decimal("960") / (order["price"] * multiplier))
+                    for order in orders[:4]:
+                        expected = int(Decimal("480") / (order["price"] * multiplier))
                         self.assertEqual(expected if side is Side.LONG else -expected, order["size"])
                     state.close()
 
-    async def test_source_unequal_weights_keep_first_grid_even_if_effective_weights_match(self):
+    async def test_same_effective_weights_do_not_replace_identical_grid(self):
         original = self.five_leg_actions()[0]
         await self.executor.execute_many((original,))
         prior_hash = self.state.get_signal(original.signal_id)["plan_hash"]
@@ -346,17 +337,12 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
             for leg, weight in zip(original.entries, (20, 25, 20, 20, 15))
         ))
         self.gate.calls.clear()
-        await self.executor.execute_many((edited,))
-        orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
-        self.assertEqual(18, len([c for c in self.gate.calls if c[0] == "cancel_futures_order"]))
-        self.assertEqual(20, len(orders))
-        self.assertEqual(
-            [Decimal("79000"), Decimal("79666.7"), Decimal("80333.3"), Decimal("81000")],
-            [order["price"] for order in orders[:4]],
-        )
-        self.assertNotEqual(prior_hash, self.state.get_signal(original.signal_id)["plan_hash"])
+        result = await self.executor.execute_many((edited,))
+        self.assertEqual("unchanged", result[0].status)
+        self.assertEqual([], self.gate.calls)
+        self.assertEqual(prior_hash, self.state.get_signal(original.signal_id)["plan_hash"])
 
-    async def test_first_inner_split_uses_step_number_and_sorted_price_bounds(self):
+    async def test_first_grid_uses_step_number_and_sorted_price_bounds(self):
         original = self.five_leg_actions()[0]
         action = replace(original, entries=tuple(
             replace(leg, low=leg.high, high=leg.low) for leg in reversed(original.entries)
@@ -364,22 +350,26 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         await self.executor.execute_many((action,))
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
         first_step_orders = [order for order in orders if "l1g" in order["text"]]
-        self.assertEqual(2, len(first_step_orders))
-        self.assertEqual([Decimal("79666.7"), Decimal("80333.3")],
+        self.assertEqual(4, len(first_step_orders))
+        self.assertEqual([Decimal("79000"), Decimal("79666.7"), Decimal("80333.3"), Decimal("81000")],
                          [order["price"] for order in first_step_orders])
-        self.assertEqual([120, 119], [order["size"] for order in first_step_orders])
+        self.assertEqual([60, 60, 59, 59], [order["size"] for order in first_step_orders])
 
-    async def test_first_inner_split_stays_two_orders_with_other_grid_count(self):
+    async def test_every_leg_follows_other_grid_count(self):
         executor = ActionExecutor(self.gate, self.state, replace(self.executor.config, grid_points=3))
         await executor.execute_many(self.five_leg_actions())
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
-        self.assertEqual(14, len(orders))
-        self.assertEqual([Decimal("79666.7"), Decimal("80333.3")],
-                         [order["price"] for order in orders[:2]])
-        self.assertEqual([Decimal("79000"), Decimal("80000"), Decimal("81000")],
-                         [order["price"] for order in orders[2:5]])
+        self.assertEqual(15, len(orders))
+        for index, weight in enumerate((20, 25, 20, 20, 15)):
+            leg_orders = orders[index * 3:(index + 1) * 3]
+            self.assertEqual([Decimal("79000"), Decimal("80000"), Decimal("81000")],
+                             [order["price"] for order in leg_orders])
+            for order in leg_orders:
+                expected = int(Decimal("960") * weight / 100 * 10 / 3
+                               / (order["price"] * Decimal("0.0001")))
+                self.assertEqual(expected, order["size"])
 
-    async def test_first_inner_split_preserves_both_orders_when_tick_prices_coincide(self):
+    async def test_first_grid_deduplicates_coincident_tick_prices_like_other_legs(self):
         original = self.five_leg_actions()[0]
         action = replace(original, entries=tuple(
             replace(leg, low=Decimal("79999.99"), high=Decimal("80000.01"))
@@ -387,12 +377,9 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         ))
         await self.executor.execute_many((action,))
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
-        first_step_orders = [order for order in orders if "l1g" in order["text"]]
-        self.assertEqual(2, len(first_step_orders))
-        self.assertEqual([Decimal("80000"), Decimal("80000")],
-                         [order["price"] for order in first_step_orders])
-        self.assertEqual([120, 120], [order["size"] for order in first_step_orders])
-        self.assertNotEqual(first_step_orders[0]["text"], first_step_orders[1]["text"])
+        self.assertEqual(5, len(orders))
+        self.assertEqual([Decimal("80000")] * 5, [order["price"] for order in orders])
+        self.assertEqual([240, 300, 240, 240, 180], [order["size"] for order in orders])
 
     async def test_real_btc_and_eth_entry_plans_can_be_active_together(self):
         await self.executor.execute_many(parse_record(MESSAGES[481]))
