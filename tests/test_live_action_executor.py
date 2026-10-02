@@ -211,7 +211,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
             Decimal("79000"), Decimal("79666.7"),
             Decimal("80333.3"), Decimal("81000"),
         ]
-        expected_weights = [20, 20, 25, 20, 15]
+        expected_weights = [20, 25, 20, 20, 15]
         for index, weight in enumerate(expected_weights):
             expected_sizes = [
                 int(
@@ -232,7 +232,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("100", signal["allocation_pct"])
         self.assertEqual("960", signal["planned_margin"])
         self.assertTrue(any(
-            "execution_weights={1: '20', 2: '20', 3: '25', 4: '20', 5: '15'}" in log
+            "execution_weights={1: '20', 2: '25', 3: '20', 4: '20', 5: '15'}" in log
             for log in captured.output
         ))
         # The parser's result must remain the original message, not the override.
@@ -251,7 +251,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("dry-run", result[0].status)
         self.assertEqual([], self.gate.calls)
         self.assertEqual(
-            ["20", "20", "25", "20", "15"],
+            ["20", "25", "20", "20", "15"],
             [leg["weight_pct"] for leg in self.state.get_signal(2000)["entries"]],
         )
 
@@ -263,7 +263,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                     action = replace(original, symbols=(symbol,), side=side)
                     effective = _execution_entry_plan(action)
                     self.assertEqual(
-                        [Decimal(weight) for weight in (20, 20, 25, 20, 15)],
+                        [Decimal(weight) for weight in (20, 25, 20, 20, 15)],
                         [leg.weight_pct for leg in effective.entries],
                     )
                     self.assertEqual(action.symbols, effective.symbols)
@@ -296,7 +296,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         effective = _execution_entry_plan(reversed_action)
 
         self.assertEqual(
-            {1: Decimal("20"), 2: Decimal("20"), 3: Decimal("25"),
+            {1: Decimal("20"), 2: Decimal("25"), 3: Decimal("20"),
              4: Decimal("20"), 5: Decimal("15")},
             {leg.step: leg.weight_pct for leg in effective.entries},
         )

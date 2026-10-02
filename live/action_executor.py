@@ -24,8 +24,8 @@ LOGGER = logging.getLogger(__name__)
 SUPPORTED_SYMBOLS = ("BTCUSDT", "ETHUSDT")
 FIVE_LEG_EXECUTION_WEIGHTS = {
     1: Decimal("20"),
-    2: Decimal("20"),
-    3: Decimal("25"),
+    2: Decimal("25"),
+    3: Decimal("20"),
     4: Decimal("20"),
     5: Decimal("15"),
 }
