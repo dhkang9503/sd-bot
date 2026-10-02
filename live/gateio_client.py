@@ -173,7 +173,7 @@ class GateIOClient:
         return spec
 
     async def set_leverage(
-        self, symbol: str, leverage: int, margin_mode: str = "isolated"
+        self, symbol: str, leverage: int, margin_mode: str = "cross"
     ) -> Any:
         self._require_live()
         contract = gate_contract(symbol)
@@ -251,7 +251,7 @@ class GateIOClient:
         text: str,
         reduce_only: bool = False,
         close: bool = False,
-        margin_mode: str = "isolated",
+        margin_mode: str = "cross",
         take_profit: Decimal | None = None,
         stop_loss: Decimal | None = None,
     ) -> dict[str, Any]:

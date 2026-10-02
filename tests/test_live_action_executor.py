@@ -56,7 +56,7 @@ class FakeGate:
         self.calls.append(("get_account", {}))
         return dict(self.account)
 
-    async def set_leverage(self, symbol: str, leverage: int, margin_mode: str = "isolated"):
+    async def set_leverage(self, symbol: str, leverage: int, margin_mode: str = "cross"):
         self.calls.append(
             ("set_leverage", {"symbol": symbol, "leverage": leverage, "margin_mode": margin_mode})
         )
@@ -118,7 +118,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                 margin_reserve_pct=Decimal("4"),
                 max_leverage=20,
                 grid_points=4,
-                margin_mode="isolated",
+                margin_mode="cross",
                 duplicate_window_seconds=30,
                 trigger_expiration_seconds=604800,
             ),
@@ -128,14 +128,14 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.state.close()
         self.temp.cleanup()
 
-    async def test_real_entry_message_creates_isolated_gate_grid(self):
+    async def test_real_entry_message_creates_cross_gate_grid(self):
         result = await self.executor.execute_many(parse_record(MESSAGES[41]))
 
         self.assertEqual("executed", result[0].status)
         leverage_calls = [data for name, data in self.gate.calls if name == "set_leverage"]
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
         self.assertEqual(
-            [{"symbol": "BTCUSDT", "leverage": 10, "margin_mode": "isolated"}],
+            [{"symbol": "BTCUSDT", "leverage": 10, "margin_mode": "cross"}],
             leverage_calls,
         )
         self.assertEqual(20, len(orders))
@@ -164,7 +164,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                 margin_reserve_pct=Decimal("4"),
                 max_leverage=20,
                 grid_points=4,
-                margin_mode="isolated",
+                margin_mode="cross",
                 duplicate_window_seconds=30,
                 trigger_expiration_seconds=604800,
             ),

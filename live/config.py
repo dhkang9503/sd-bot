@@ -82,7 +82,7 @@ class Settings:
         margin_reserve_pct = _decimal("MARGIN_RESERVE_PCT", "4")
         max_leverage = _int("MAX_LEVERAGE", 20)
         grid_points = _int("ENTRY_GRID_POINTS", 4)
-        margin_mode = os.getenv("GATE_MARGIN_MODE", "isolated").strip().lower()
+        margin_mode = os.getenv("GATE_MARGIN_MODE", "cross").strip().lower()
 
         if margin_reserve_pct < 0 or margin_reserve_pct >= 100:
             raise ValueError("MARGIN_RESERVE_PCT must be at least 0 and below 100")
@@ -90,8 +90,8 @@ class Settings:
             raise ValueError("MAX_LEVERAGE must be positive")
         if grid_points <= 0:
             raise ValueError("ENTRY_GRID_POINTS must be positive")
-        if margin_mode != "isolated":
-            raise ValueError("this bot currently supports GATE_MARGIN_MODE=isolated only")
+        if margin_mode != "cross":
+            raise ValueError("this bot requires GATE_MARGIN_MODE=cross")
         if live_trading:
             if not api_key or not api_secret:
                 raise ValueError(

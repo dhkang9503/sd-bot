@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
 from live.gateio_client import GateIOClient
@@ -54,6 +55,43 @@ class GatePositionResponseLoggingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("test-key", log)
         self.assertNotIn("test-secret", log)
 
+
+class GateCrossMarginRequestTests(unittest.IsolatedAsyncioTestCase):
+    def make_client(self) -> GateIOClient:
+        client = GateIOClient(
+            api_key="test-key",
+            api_secret="test-secret",
+            host="https://api.gateio.ws",
+            live_trading=True,
+        )
+        client._request = AsyncMock(return_value={"id": "1"})
+        return client
+
+    async def test_set_leverage_defaults_to_cross(self) -> None:
+        client = self.make_client()
+
+        await client.set_leverage("BTCUSDT", 10)
+
+        client._request.assert_awaited_once_with(
+            "POST",
+            "/futures/usdt/positions/BTC_USDT/set_leverage",
+            params={"leverage": 10, "margin_mode": "cross"},
+            private=True,
+        )
+
+    async def test_futures_order_defaults_to_cross(self) -> None:
+        client = self.make_client()
+
+        await client.create_futures_order(
+            symbol="BTCUSDT",
+            size=1,
+            price=Decimal("80000"),
+            tif="gtc",
+            text="t-test",
+        )
+
+        body = client._request.await_args.kwargs["body"]
+        self.assertEqual("cross", body["pos_margin_mode"])
 
 if __name__ == "__main__":
     unittest.main()

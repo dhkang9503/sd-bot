@@ -83,9 +83,21 @@ class StateStore:
         now = time.time()
         with self._lock:
             previous = self._data["events"].get(event_key)
-            if previous and previous["status"] in {"processing", "done"}:
+            body_digest = event_key.rsplit(":", 1)[-1]
+            legacy_prefix = f"{chat_id}:{message_id}:"
+            legacy_suffix = f":{body_digest}"
+            legacy_match = any(
+                key.startswith(legacy_prefix) and key.endswith(legacy_suffix)
+                for key in self._data["events"]
+            )
+            # Telegram delivery is at-least-once. Never automatically reclaim
+            # the same message body, including after a failed attempt: an
+            # exchange mutation may have succeeded before the local exception.
+            # A real text edit gets a different body digest and event key. The
+            # suffix check also recognizes keys written by the former
+            # chat:id:revision:digest format during a rolling deployment.
+            if previous or legacy_match:
                 return False
-            created_at = previous["created_at"] if previous else now
             self._data["events"][event_key] = {
                 "event_key": event_key,
                 "chat_id": chat_id,
@@ -93,7 +105,7 @@ class StateStore:
                 "revision": revision,
                 "status": "processing",
                 "error": None,
-                "created_at": created_at,
+                "created_at": now,
                 "updated_at": now,
             }
             self._save()

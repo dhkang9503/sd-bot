@@ -71,10 +71,25 @@ class TelegramTradingRunner:
     async def _on_message(self, event: Any) -> None:
         message = event.message
         text = message.raw_text or ""
+
+        # Telegram may emit UpdateEditChannelMessage for reaction/view metadata
+        # changes. Telethon exposes those as MessageEdited with edit_hide=True,
+        # even though the Telegram UI does not mark the post as edited.
+        if message.edit_date is not None and getattr(message, "edit_hide", False):
+            LOGGER.debug(
+                "hidden Telegram edit ignored message=%s edit_date=%s",
+                message.id,
+                message.edit_date.isoformat(),
+            )
+            return
+
         revision_time: datetime | None = message.edit_date or message.date
         revision = revision_time.isoformat() if revision_time else "unknown"
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-        event_key = f"{event.chat_id}:{message.id}:{revision}:{digest}"
+        # A visible edit is only actionable when parser input changed. Excluding
+        # edit_date prevents reactions, views, or duplicate Telegram delivery
+        # from executing an identical message again.
+        event_key = f"{event.chat_id}:{message.id}:{digest}"
 
         if not self.state.claim_event(
             event_key, int(event.chat_id), int(message.id), revision

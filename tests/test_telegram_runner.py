@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from live.state_store import StateStore
 from live.telegram_runner import (
     TelegramSessionUnauthorizedError,
     TelegramTradingRunner,
@@ -35,6 +40,85 @@ class TelegramRunnerAuthenticationTests(unittest.IsolatedAsyncioTestCase):
 
         runner.client.connect.assert_awaited_once_with()
         runner.client.run_until_disconnected.assert_awaited_once_with()
+
+
+class TelegramRunnerDeduplicationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.state = StateStore(Path(self.temp.name) / "state.json")
+        self.runner = object.__new__(TelegramTradingRunner)
+        self.runner.chat_id = -1003858255303
+        self.runner.client = AsyncMock()
+        self.runner.executor = AsyncMock()
+        self.runner.executor.execute_many.return_value = []
+        self.runner.state = self.state
+        self.created = datetime(2026, 10, 1, 8, 23, 15, tzinfo=timezone.utc)
+
+    async def asyncTearDown(self) -> None:
+        self.state.close()
+        self.temp.cleanup()
+
+    def event(
+        self,
+        text: str,
+        *,
+        edit_date: datetime | None = None,
+        edit_hide: bool = False,
+    ) -> SimpleNamespace:
+        message = SimpleNamespace(
+            id=1243,
+            raw_text=text,
+            date=self.created,
+            edit_date=edit_date,
+            edit_hide=edit_hide,
+            reply_to_msg_id=None,
+        )
+        return SimpleNamespace(chat_id=self.runner.chat_id, message=message)
+
+    async def test_hidden_reaction_update_is_ignored(self) -> None:
+        text = "205승 2패 115연승"
+        await self.runner._on_message(self.event(text))
+        await self.runner._on_message(
+            self.event(
+                text,
+                edit_date=self.created + timedelta(seconds=4),
+                edit_hide=True,
+            )
+        )
+
+        self.runner.executor.execute_many.assert_awaited_once()
+
+    async def test_same_text_with_different_edit_date_is_processed_once(self) -> None:
+        text = "205승 2패 115연승"
+        await self.runner._on_message(self.event(text))
+        await self.runner._on_message(
+            self.event(text, edit_date=self.created + timedelta(seconds=5))
+        )
+
+        self.runner.executor.execute_many.assert_awaited_once()
+
+    async def test_changed_text_is_processed_as_a_real_edit(self) -> None:
+        await self.runner._on_message(self.event("익절가 대기"))
+        await self.runner._on_message(
+            self.event(
+                "익절가 85000",
+                edit_date=self.created + timedelta(minutes=1),
+            )
+        )
+
+        self.assertEqual(2, self.runner.executor.execute_many.await_count)
+
+    async def test_failed_message_body_is_not_automatically_retried(self) -> None:
+        self.runner.executor.execute_many.side_effect = RuntimeError("exchange failed")
+        text = "비트 시장가 익절"
+
+        with self.assertLogs("live.telegram_runner", level="ERROR"):
+            await self.runner._on_message(self.event(text))
+        await self.runner._on_message(
+            self.event(text, edit_date=self.created + timedelta(seconds=2))
+        )
+
+        self.runner.executor.execute_many.assert_awaited_once()
 
 
 if __name__ == "__main__":
