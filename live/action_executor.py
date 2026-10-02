@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any, Protocol
 
@@ -22,6 +22,30 @@ from .trading_message_parser import (
 
 LOGGER = logging.getLogger(__name__)
 SUPPORTED_SYMBOLS = ("BTCUSDT", "ETHUSDT")
+FIVE_LEG_EXECUTION_WEIGHTS = {
+    1: Decimal("20"),
+    2: Decimal("20"),
+    3: Decimal("25"),
+    4: Decimal("20"),
+    5: Decimal("15"),
+}
+
+
+def _execution_entry_plan(action: Action) -> Action:
+    """Override only a complete five-step plan with 20% on every step."""
+    if (
+        len(action.entries) == 5
+        and {leg.step for leg in action.entries} == set(FIVE_LEG_EXECUTION_WEIGHTS)
+        and all(leg.weight_pct == Decimal("20") for leg in action.entries)
+    ):
+        return replace(
+            action,
+            entries=tuple(
+                replace(leg, weight_pct=FIVE_LEG_EXECUTION_WEIGHTS[leg.step])
+                for leg in action.entries
+            ),
+        )
+    return action
 
 
 class ExecutionRejected(RuntimeError):
@@ -208,6 +232,14 @@ class ActionExecutor:
                 f"leverage {action.leverage} exceeds configured limit "
                 f"{self.config.max_leverage}"
             )
+        source_action = action
+        action = _execution_entry_plan(action)
+        LOGGER.info(
+            "entry weights signal=%s source_weights=%s execution_weights=%s",
+            action.signal_id,
+            {leg.step: str(leg.weight_pct) for leg in source_action.entries},
+            {leg.step: str(leg.weight_pct) for leg in action.entries},
+        )
         requested_allocation = sum(
             (leg.weight_pct for leg in action.entries), Decimal("0")
         )

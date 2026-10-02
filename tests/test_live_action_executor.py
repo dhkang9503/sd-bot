@@ -3,14 +3,20 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from live.action_executor import ActionExecutor, ExecutionConfig, ExecutionRejected
+from live.action_executor import (
+    ActionExecutor,
+    ExecutionConfig,
+    ExecutionRejected,
+    _execution_entry_plan,
+)
 from live.gateio_client import ContractSpec
 from live.state_store import StateStore
-from live.trading_message_parser import parse_record
+from live.trading_message_parser import Side, parse_record
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -182,6 +188,118 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([60, 60, 59, 59], [order["size"] for order in orders[:4]])
         self.assertEqual("1000", self.state.get_signal(1068)["account_total_at_entry"])
         self.assertEqual("960", self.state.get_signal(1068)["planned_margin"])
+
+    def five_leg_actions(self):
+        return parse_record({
+            "id": 2000,
+            "text": "비트코인 롱 10배\n" + "\n".join(
+                f"{step}차매수 79~81K 비중20%" for step in range(1, 6)
+            ) + "\n익절가 대기\n손절가 대기",
+        })
+
+    async def test_five_equal_legs_use_custom_weights_for_actual_grid_orders(self):
+        actions = self.five_leg_actions()
+
+        with self.assertLogs("live.action_executor", level="INFO") as captured:
+            result = await self.executor.execute_many(actions)
+
+        self.assertEqual("executed", result[0].status)
+        orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
+        self.assertEqual(20, len(orders))
+        # $960 usable capital at 10x, each leg divided across four prices.
+        prices = [
+            Decimal("79000"), Decimal("79666.7"),
+            Decimal("80333.3"), Decimal("81000"),
+        ]
+        expected_weights = [20, 20, 25, 20, 15]
+        for index, weight in enumerate(expected_weights):
+            expected_sizes = [
+                int(
+                    Decimal("960") * Decimal(weight) / 100 * 10 / 4
+                    / (price * Decimal("0.0001"))
+                )
+                for price in prices
+            ]
+            self.assertEqual(
+                expected_sizes,
+                [order["size"] for order in orders[index * 4:(index + 1) * 4]],
+            )
+        signal = self.state.get_signal(2000)
+        self.assertEqual(
+            [str(weight) for weight in expected_weights],
+            [leg["weight_pct"] for leg in signal["entries"]],
+        )
+        self.assertEqual("100", signal["allocation_pct"])
+        self.assertEqual("960", signal["planned_margin"])
+        self.assertTrue(any(
+            "execution_weights={1: '20', 2: '20', 3: '25', 4: '20', 5: '15'}" in log
+            for log in captured.output
+        ))
+        # The parser's result must remain the original message, not the override.
+        self.assertEqual(
+            [Decimal("20")] * 5,
+            [leg.weight_pct for leg in actions[0].entries],
+        )
+
+    async def test_dry_run_stores_the_same_custom_execution_weights(self):
+        executor = ActionExecutor(
+            self.gate, self.state, replace(self.executor.config, live_trading=False)
+        )
+
+        result = await executor.execute_many(self.five_leg_actions())
+
+        self.assertEqual("dry-run", result[0].status)
+        self.assertEqual([], self.gate.calls)
+        self.assertEqual(
+            ["20", "20", "25", "20", "15"],
+            [leg["weight_pct"] for leg in self.state.get_signal(2000)["entries"]],
+        )
+
+    async def test_custom_weights_apply_to_btc_eth_long_and_short(self):
+        original = self.five_leg_actions()[0]
+        for symbol in ("BTCUSDT", "ETHUSDT"):
+            for side in (Side.LONG, Side.SHORT):
+                with self.subTest(symbol=symbol, side=side):
+                    action = replace(original, symbols=(symbol,), side=side)
+                    effective = _execution_entry_plan(action)
+                    self.assertEqual(
+                        [Decimal(weight) for weight in (20, 20, 25, 20, 15)],
+                        [leg.weight_pct for leg in effective.entries],
+                    )
+                    self.assertEqual(action.symbols, effective.symbols)
+                    self.assertEqual(action.side, effective.side)
+
+    async def test_other_counts_or_unequal_weights_are_unchanged(self):
+        original = self.five_leg_actions()[0]
+        variants = [
+            replace(original, entries=original.entries[:4]),
+            replace(
+                original,
+                entries=original.entries + (replace(original.entries[-1], step=6),),
+            ),
+            replace(original, entries=tuple(
+                replace(leg, weight_pct=Decimal(weight))
+                for leg, weight in zip(original.entries, (10, 20, 30, 20, 20))
+            )),
+            replace(original, entries=tuple(
+                replace(leg, step=leg.step + 1) for leg in original.entries
+            )),
+        ]
+        for action in variants:
+            with self.subTest(entries=action.entries):
+                self.assertIs(action, _execution_entry_plan(action))
+
+    async def test_custom_weights_follow_step_number_not_message_order(self):
+        original = self.five_leg_actions()[0]
+        reversed_action = replace(original, entries=tuple(reversed(original.entries)))
+
+        effective = _execution_entry_plan(reversed_action)
+
+        self.assertEqual(
+            {1: Decimal("20"), 2: Decimal("20"), 3: Decimal("25"),
+             4: Decimal("20"), 5: Decimal("15")},
+            {leg.step: leg.weight_pct for leg in effective.entries},
+        )
 
     async def test_real_btc_and_eth_entry_plans_can_be_active_together(self):
         await self.executor.execute_many(parse_record(MESSAGES[481]))
