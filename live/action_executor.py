@@ -31,13 +31,17 @@ FIVE_LEG_EXECUTION_WEIGHTS = {
 }
 
 
-def _execution_entry_plan(action: Action) -> Action:
-    """Override only a complete five-step plan with 20% on every step."""
-    if (
+def _is_five_equal_entry_plan(action: Action) -> bool:
+    return (
         len(action.entries) == 5
         and {leg.step for leg in action.entries} == set(FIVE_LEG_EXECUTION_WEIGHTS)
         and all(leg.weight_pct == Decimal("20") for leg in action.entries)
-    ):
+    )
+
+
+def _execution_entry_plan(action: Action) -> Action:
+    """Override only a complete five-step plan with 20% on every step."""
+    if _is_five_equal_entry_plan(action):
         return replace(
             action,
             entries=tuple(
@@ -233,12 +237,14 @@ class ActionExecutor:
                 f"{self.config.max_leverage}"
             )
         source_action = action
+        first_leg_at_upper = _is_five_equal_entry_plan(source_action)
         action = _execution_entry_plan(action)
         LOGGER.info(
-            "entry weights signal=%s source_weights=%s execution_weights=%s",
+            "entry weights signal=%s source_weights=%s execution_weights=%s first_leg_at_upper=%s",
             action.signal_id,
             {leg.step: str(leg.weight_pct) for leg in source_action.entries},
             {leg.step: str(leg.weight_pct) for leg in action.entries},
+            first_leg_at_upper,
         )
         requested_allocation = sum(
             (leg.weight_pct for leg in action.entries), Decimal("0")
@@ -246,7 +252,12 @@ class ActionExecutor:
         if requested_allocation > 100:
             raise ExecutionRejected("entry weights exceed 100%")
 
-        plan_hash = hashlib.sha256(action_json(action).encode("utf-8")).hexdigest()
+        plan_json = action_json(action)
+        if first_leg_at_upper:
+            # The same effective weights can originate from unequal source
+            # weights, which must retain the regular grid placement policy.
+            plan_json += "|FIRST_LEG_AT_UPPER"
+        plan_hash = hashlib.sha256(plan_json.encode("utf-8")).hexdigest()
         previous = self.state.get_signal(action.signal_id)
         if previous and previous["plan_hash"] == plan_hash and previous["status"] == "ACTIVE":
             return ExecutionResult(action.type, "unchanged", f"signal {action.signal_id}")
@@ -338,7 +349,8 @@ class ActionExecutor:
         )
 
         order_count = await self._place_entry_grid(
-            action, spec, plan_hash, usable_capital
+            action, spec, plan_hash, usable_capital,
+            first_leg_at_upper=first_leg_at_upper,
         )
         if order_count == 0:
             raise ExecutionRejected(
@@ -358,6 +370,8 @@ class ActionExecutor:
         spec: ContractSpec,
         plan_hash: str,
         usable_capital: Decimal,
+        *,
+        first_leg_at_upper: bool = False,
     ) -> int:
         assert action.signal_id is not None
         assert action.leverage is not None
@@ -367,7 +381,10 @@ class ActionExecutor:
         placed = 0
 
         for leg in action.entries:
-            prices = _grid(leg.low, leg.high, self.config.grid_points, spec.price_step)
+            if first_leg_at_upper and leg.step == 1:
+                prices = (_round_price(max(leg.low, leg.high), spec.price_step),)
+            else:
+                prices = _grid(leg.low, leg.high, self.config.grid_points, spec.price_step)
             leg_notional = (
                 usable_capital
                 * leg.weight_pct
