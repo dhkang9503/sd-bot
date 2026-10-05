@@ -381,16 +381,14 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([Decimal("80000")] * 5, [order["price"] for order in orders])
         self.assertEqual([240, 300, 240, 240, 180], [order["size"] for order in orders])
 
-    async def test_real_btc_and_eth_entry_plans_can_be_active_together(self):
+    async def test_real_eth_message_does_not_create_orders_or_state_after_btc_entry(self):
         await self.executor.execute_many(parse_record(MESSAGES[481]))
-        # BTC has reserved $480 (50% of the $960 usable pool), leaving $520
-        # available in a $1,000 account. ETH may consume the other $480.
-        self.gate.account["available"] = "520"
+        self.gate.calls.clear()
         result = await self.executor.execute_many(parse_record(MESSAGES[483]))
-
-        self.assertEqual("executed", result[0].status)
+        self.assertEqual([], result)
+        self.assertEqual([], self.gate.calls)
         self.assertEqual("BTCUSDT", self.state.active_signal_for_symbol("BTCUSDT")["symbol"])
-        self.assertEqual("ETHUSDT", self.state.active_signal_for_symbol("ETHUSDT")["symbol"])
+        self.assertIsNone(self.state.active_signal_for_symbol("ETHUSDT"))
 
     async def test_reconciliation_closes_finished_signal_before_new_entry(self):
         await self.executor.execute_many(parse_record(MESSAGES[41]))
@@ -430,7 +428,10 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         await self.executor.execute_many(parse_record(MESSAGES[1068]))
 
         with self.assertRaises(ExecutionRejected):
-            await self.executor.execute_many(parse_record(MESSAGES[40]))
+            await self.executor.execute_many((replace(
+                parse_record(MESSAGES[1068])[0], signal_id=40, source_message_id=40,
+                symbols=("ETHUSDT",),
+            ),))
 
     async def test_real_reply_cancel_only_cancels_stored_entry_orders(self):
         await self.executor.execute_many(parse_record(MESSAGES[148]))

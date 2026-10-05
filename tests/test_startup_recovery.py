@@ -141,7 +141,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], self.gate.calls)
 
     async def test_excluded_keywords_bypass_parser_in_recovery(self):
-        for word in ("조쿠", "좆쿠"):
+        for word in ("조쿠", "좆쿠", "이더"):
             self.write_message(f"{word}\n{RECOVERY_TEXT}")
             with patch("live.recovery.parse_message") as parser, self.assertLogs(
                 "live.recovery", level="WARNING"

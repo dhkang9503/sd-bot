@@ -121,7 +121,7 @@ class TelegramRunnerDeduplicationTests(unittest.IsolatedAsyncioTestCase):
         self.runner.executor.execute_many.assert_awaited_once()
 
     async def test_excluded_messages_are_logged_without_parsing_or_execution(self) -> None:
-        for word in ("조쿠", "좆쿠"):
+        for word in ("조쿠", "좆쿠", "이더"):
             text = f"{word} 비트 시장가익절"
             with self.subTest(word=word), patch(
                 "live.telegram_runner.parse_message"
@@ -136,14 +136,27 @@ class TelegramRunnerDeduplicationTests(unittest.IsolatedAsyncioTestCase):
     async def test_excluded_reply_target_is_not_restored(self) -> None:
         from live.trading_message_parser import parse_message
 
-        self.runner.client.get_messages.return_value = SimpleNamespace(
-            id=1245,
-            raw_text="조쿠 비트코인 롱 10배\n1차매수 85000~86000 비중20%",
-            reply_to_msg_id=None,
-        )
-        actions = parse_message("비트 시장가익절", message_id=1246, reply_to_message_id=1245)
-        await self.runner._hydrate_reply_signal(actions)
-        self.assertIsNone(self.state.get_signal(1245))
+        for word in ("조쿠", "좆쿠", "이더"):
+            with self.subTest(word=word):
+                self.runner.client.get_messages.return_value = SimpleNamespace(
+                    id=1245,
+                    raw_text=f"{word} 비트코인 롱 10배\n1차매수 85000~86000 비중20%",
+                    reply_to_msg_id=None,
+                )
+                actions = parse_message("비트 시장가익절", message_id=1246, reply_to_message_id=1245)
+                await self.runner._hydrate_reply_signal(actions)
+                self.assertIsNone(self.state.get_signal(1245))
+
+    async def test_edit_containing_eth_does_not_execute_after_btc_message(self) -> None:
+        await self.runner._on_message(self.event("비트 시장가익절"))
+        self.runner.executor.execute_many.reset_mock()
+        with patch("live.telegram_runner.parse_message") as parser:
+            await self.runner._on_message(self.event(
+                "비트 이더 시장가익절", edit_date=self.created + timedelta(minutes=1),
+            ))
+            parser.assert_not_called()
+        self.runner.executor.execute_many.assert_not_awaited()
+
 
 
 if __name__ == "__main__":
