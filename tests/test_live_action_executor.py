@@ -7,12 +7,14 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from live.action_executor import (
     ActionExecutor,
     ExecutionConfig,
     ExecutionRejected,
     _execution_entry_plan,
+    _entry_grid_allocations,
 )
 from live.gateio_client import ContractSpec
 from live.state_store import StateStore
@@ -108,6 +110,41 @@ class FakeGate:
         self.calls.append(("cancel_price_order", {"order_id": order_id}))
         for orders in self.open_price_orders.values():
             orders.pop(str(order_id), None)
+
+
+class EntryGridAllocationTests(unittest.TestCase):
+    def test_rounding_collisions_merge_their_shares_without_losing_allocation(self):
+        for side, shares in ((Side.LONG, (Decimal("0.375"), Decimal("0.625"))),
+                             (Side.SHORT, (Decimal("0.25"), Decimal("0.75")))):
+            with self.subTest(side=side):
+                result = _entry_grid_allocations(
+                    Decimal("100"), Decimal("100.1"), 3, Decimal("0.1"), side, Decimal("25"),
+                )
+                self.assertEqual(((Decimal("100"), shares[0]), (Decimal("100.1"), shares[1])), result)
+                self.assertEqual(Decimal("1"), sum(share for _, share in result))
+
+    def test_reversed_bounds_and_flat_range_preserve_total_allocation(self):
+        for side in (Side.LONG, Side.SHORT):
+            with self.subTest(side=side):
+                normal = _entry_grid_allocations(Decimal("100"), Decimal("200"), 20,
+                                                Decimal("0.1"), side, Decimal("25"))
+                reversed_bounds = _entry_grid_allocations(Decimal("200"), Decimal("100"), 20,
+                                                         Decimal("0.1"), side, Decimal("25"))
+                self.assertEqual(normal, reversed_bounds)
+                self.assertEqual(Decimal("1"), sum(share for _, share in normal))
+                flat = _entry_grid_allocations(Decimal("100"), Decimal("100"), 20,
+                                              Decimal("0.1"), side, Decimal("25"))
+                self.assertEqual(((Decimal("100"), Decimal("1")),), flat)
+
+    def test_zero_and_full_first_weight_preserve_total_allocation(self):
+        for weight in (Decimal("0"), Decimal("100")):
+            for side in (Side.LONG, Side.SHORT):
+                with self.subTest(weight=weight, side=side):
+                    result = _entry_grid_allocations(Decimal("100"), Decimal("200"), 20,
+                                                    Decimal("0.1"), side, weight)
+                    self.assertEqual(Decimal("1"), sum(share for _, share in result))
+                    first_index = -1 if side is Side.LONG else 0
+                    self.assertEqual(weight / 100, result[first_index][1])
 
 
 class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
@@ -364,8 +401,8 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
             leg_orders = orders[index * 3:(index + 1) * 3]
             self.assertEqual([Decimal("79000"), Decimal("80000"), Decimal("81000")],
                              [order["price"] for order in leg_orders])
-            for order in leg_orders:
-                expected = int(Decimal("960") * weight / 100 * 10 / 3
+            for order, share in zip(leg_orders, (Decimal("0.375"), Decimal("0.375"), Decimal("0.25"))):
+                expected = int(Decimal("960") * weight / 100 * 10 * share
                                / (order["price"] * Decimal("0.0001")))
                 self.assertEqual(expected, order["size"])
 
@@ -380,6 +417,78 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(5, len(orders))
         self.assertEqual([Decimal("80000")] * 5, [order["price"] for order in orders])
         self.assertEqual([240, 300, 240, 240, 180], [order["size"] for order in orders])
+
+    async def test_twenty_point_grid_reserves_first_share_for_every_leg_and_side(self):
+        original = self.five_leg_actions()[0]
+        for side, first_pct in ((Side.LONG, Decimal("25")), (Side.SHORT, Decimal("40"))):
+            with self.subTest(side=side):
+                gate = FakeGate()
+                state = StateStore(Path(self.temp.name) / f"weighted-{side.value}.json")
+                executor = ActionExecutor(gate, state, replace(
+                    self.executor.config, grid_points=20, first_order_weight_pct=first_pct,
+                ))
+                action = replace(original, side=side)
+                with self.assertLogs("live.action_executor", level="INFO") as logs:
+                    result = await executor.execute_many((action,))
+                self.assertEqual("executed", result[0].status)
+                orders = [data for name, data in gate.calls if name == "create_futures_order"]
+                self.assertEqual(100, len(orders))
+                for leg_index, weight in enumerate((20, 25, 20, 20, 15)):
+                    leg_orders = orders[leg_index * 20:(leg_index + 1) * 20]
+                    self.assertEqual(Decimal("79000"), leg_orders[0]["price"])
+                    self.assertEqual(Decimal("81000"), leg_orders[-1]["price"])
+                    for index, order in enumerate(leg_orders):
+                        first = index == (19 if side is Side.LONG else 0)
+                        share = first_pct / 100 if first else (100 - first_pct) / 100 / 19
+                        expected = int(Decimal("960") * weight / 100 * 10 * share
+                                       / (order["price"] * Decimal("0.0001")))
+                        self.assertEqual(expected if side is Side.LONG else -expected, order["size"])
+                self.assertTrue(any("entry grid" in line for line in logs.output))
+                self.assertEqual(["20", "25", "20", "20", "15"],
+                                 [leg["weight_pct"] for leg in state.get_signal(2000)["entries"]])
+                state.close()
+
+    async def test_one_and_two_point_grids_ignore_first_weight_for_both_sides(self):
+        original = self.five_leg_actions()[0]
+        for count in (1, 2):
+            for side in (Side.LONG, Side.SHORT):
+                with self.subTest(count=count, side=side):
+                    gate = FakeGate()
+                    state = StateStore(Path(self.temp.name) / f"exception-{count}-{side.value}.json")
+                    executor = ActionExecutor(gate, state, replace(
+                        self.executor.config, grid_points=count, first_order_weight_pct=Decimal("40"),
+                    ))
+                    await executor.execute_many((replace(original, side=side),))
+                    orders = [data for name, data in gate.calls if name == "create_futures_order"]
+                    self.assertEqual(5 * count, len(orders))
+                    prices = [Decimal("80000")] if count == 1 else [Decimal("79000"), Decimal("81000")]
+                    for leg_index, weight in enumerate((20, 25, 20, 20, 15)):
+                        leg_orders = orders[leg_index * count:(leg_index + 1) * count]
+                        self.assertEqual(prices, [order["price"] for order in leg_orders])
+                        for order in leg_orders:
+                            expected = int(Decimal("960") * weight / 100 * 10 / count
+                                           / (order["price"] * Decimal("0.0001")))
+                            self.assertEqual(expected if side is Side.LONG else -expected, order["size"])
+                    state.close()
+
+    async def test_changed_grid_policy_changes_plan_hash_and_replaces_unfilled_orders(self):
+        actions = self.five_leg_actions()
+        await self.executor.execute_many(actions)
+        prior_hash = self.state.get_signal(2000)["plan_hash"]
+        self.gate.calls.clear()
+        changed = ActionExecutor(self.gate, self.state, replace(
+            self.executor.config, first_order_weight_pct=Decimal("40"),
+        ))
+        with patch.object(self.state, "is_recent_action", return_value=False):
+            result = await changed.execute_many(actions)
+        self.assertEqual("executed", result[0].status)
+        self.assertNotEqual(prior_hash, self.state.get_signal(2000)["plan_hash"])
+        self.assertEqual(20, len([call for call in self.gate.calls if call[0] == "cancel_futures_order"]))
+        orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
+        self.assertEqual(20, len(orders))
+        # LONG upper price receives 40% of the first leg's $1,920 notional.
+        self.assertEqual(Decimal("81000"), orders[3]["price"])
+        self.assertEqual(94, orders[3]["size"])
 
     async def test_real_eth_message_does_not_create_orders_or_state_after_btc_entry(self):
         await self.executor.execute_many(parse_record(MESSAGES[481]))

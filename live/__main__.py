@@ -55,12 +55,14 @@ async def async_main() -> None:
     logger = logging.getLogger(__name__)
     logger.warning(
         "starting trading listener mode=%s chat_id=%s "
-        "reserve=%s%% max_leverage=%sx margin_mode=%s",
+        "reserve=%s%% max_leverage=%sx margin_mode=%s grid_points=%s first_order_weight=%s%%",
         "LIVE" if settings.gate_live_trading else "DRY-RUN",
         settings.telegram_chat_id,
         settings.margin_reserve_pct,
         settings.max_leverage,
         settings.gate_margin_mode,
+        settings.entry_grid_points,
+        settings.entry_first_order_weight_pct,
     )
 
     state = StateStore(settings.state_file)
@@ -79,6 +81,7 @@ async def async_main() -> None:
             margin_reserve_pct=settings.margin_reserve_pct,
             max_leverage=settings.max_leverage,
             grid_points=settings.entry_grid_points,
+            first_order_weight_pct=settings.entry_first_order_weight_pct,
             margin_mode=settings.gate_margin_mode,
             duplicate_window_seconds=settings.duplicate_action_window_seconds,
             trigger_expiration_seconds=settings.trigger_expiration_seconds,

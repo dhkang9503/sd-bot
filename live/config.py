@@ -72,6 +72,7 @@ class Settings:
     trigger_expiration_seconds: int
     state_file: Path
     log_level: str
+    entry_first_order_weight_pct: Decimal = Decimal("25")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -82,6 +83,7 @@ class Settings:
         margin_reserve_pct = _decimal("MARGIN_RESERVE_PCT", "4")
         max_leverage = _int("MAX_LEVERAGE", 20)
         grid_points = _int("ENTRY_GRID_POINTS", 4)
+        first_order_weight_pct = _decimal("ENTRY_FIRST_ORDER_WEIGHT_PCT", "25")
         margin_mode = os.getenv("GATE_MARGIN_MODE", "cross").strip().lower()
 
         if margin_reserve_pct < 0 or margin_reserve_pct >= 100:
@@ -90,6 +92,8 @@ class Settings:
             raise ValueError("MAX_LEVERAGE must be positive")
         if grid_points <= 0:
             raise ValueError("ENTRY_GRID_POINTS must be positive")
+        if not first_order_weight_pct.is_finite() or not 0 <= first_order_weight_pct <= 100:
+            raise ValueError("ENTRY_FIRST_ORDER_WEIGHT_PCT must be between 0 and 100")
         if margin_mode != "cross":
             raise ValueError("this bot requires GATE_MARGIN_MODE=cross")
         if live_trading:
@@ -123,6 +127,7 @@ class Settings:
             margin_reserve_pct=margin_reserve_pct,
             max_leverage=max_leverage,
             entry_grid_points=grid_points,
+            entry_first_order_weight_pct=first_order_weight_pct,
             duplicate_action_window_seconds=_int(
                 "DUPLICATE_ACTION_WINDOW_SECONDS", 30
             ),

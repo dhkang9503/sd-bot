@@ -7,6 +7,7 @@ import hashlib
 import logging
 from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+from fractions import Fraction
 from typing import Any, Protocol
 
 from .gateio_client import ContractSpec, GateIOError
@@ -93,6 +94,13 @@ class ExecutionConfig:
     margin_mode: str
     duplicate_window_seconds: int
     trigger_expiration_seconds: int
+    first_order_weight_pct: Decimal = Decimal("25")
+
+    def __post_init__(self) -> None:
+        if self.grid_points <= 0:
+            raise ValueError("grid_points must be positive")
+        if not self.first_order_weight_pct.is_finite() or not 0 <= self.first_order_weight_pct <= 100:
+            raise ValueError("first_order_weight_pct must be between 0 and 100")
 
 @dataclass(frozen=True)
 class ExecutionResult:
@@ -127,6 +135,36 @@ def _grid(low: Decimal, high: Decimal, count: int, step: Decimal) -> tuple[Decim
     distance = (top - bottom) / Decimal(count - 1)
     prices = [_round_price(bottom + distance * index, step) for index in range(count)]
     return tuple(dict.fromkeys(prices))
+
+
+def _entry_grid_allocations(
+    low: Decimal,
+    high: Decimal,
+    count: int,
+    step: Decimal,
+    side: Side,
+    first_order_weight_pct: Decimal,
+) -> tuple[tuple[Decimal, Fraction], ...]:
+    """Return tick-rounded prices and exact shares of a leg's notional allocation."""
+    bottom, top = sorted((low, high))
+    if count <= 2 or bottom == top:
+        prices = _grid(bottom, top, count, step)
+        return tuple((price, Fraction(1, len(prices))) for price in prices)
+
+    distance = (top - bottom) / Decimal(count - 1)
+    first_index = count - 1 if side is Side.LONG else 0
+    first_share = Fraction(first_order_weight_pct) / 100
+    other_share = (1 - first_share) / (count - 1)
+    allocations: dict[Decimal, Fraction] = {}
+    for index in range(count):
+        price = _round_price(bottom + distance * index, step)
+        if index == first_index:
+            share = first_share
+        else:
+            share = other_share
+        # Merge shares of grid points that tick rounding maps to one price.
+        allocations[price] = allocations.get(price, Fraction(0)) + share
+    return tuple(allocations.items())
 
 
 class ActionExecutor:
@@ -251,6 +289,11 @@ class ActionExecutor:
             raise ExecutionRejected("entry weights exceed 100%")
 
         plan_json = action_json(action)
+        first_weight = (
+            str(self.config.first_order_weight_pct.normalize())
+            if self.config.grid_points >= 3 else "uniform"
+        )
+        plan_json += f"|ENTRY_GRID:{self.config.grid_points}:{first_weight}"
         plan_hash = hashlib.sha256(plan_json.encode("utf-8")).hexdigest()
         previous = self.state.get_signal(action.signal_id)
         if previous and previous["plan_hash"] == plan_hash and previous["status"] == "ACTIVE":
@@ -372,7 +415,10 @@ class ActionExecutor:
         placed = 0
 
         for leg in action.entries:
-            prices = _grid(leg.low, leg.high, self.config.grid_points, spec.price_step)
+            allocations = _entry_grid_allocations(
+                leg.low, leg.high, self.config.grid_points, spec.price_step,
+                action.side, self.config.first_order_weight_pct,
+            )
             leg_notional = (
                 usable_capital
                 * leg.weight_pct
@@ -380,10 +426,18 @@ class ActionExecutor:
                 * Decimal(action.leverage)
             )
             minimum = int(spec.min_size.to_integral_value(rounding=ROUND_DOWN))
-            point_notional = leg_notional / Decimal(len(prices))
-            for index, price in enumerate(prices):
-                raw_quantity = point_notional / (price * spec.quanto_multiplier)
-                quantity = int(raw_quantity.to_integral_value(rounding=ROUND_DOWN))
+            LOGGER.info(
+                "entry grid signal=%s step=%s side=%s allocations=%s",
+                action.signal_id, leg.step, action.side.value,
+                [{"price": str(price), "share_pct": str(Decimal(share.numerator) * 100 / share.denominator)}
+                 for price, share in allocations],
+            )
+            for index, (price, share) in enumerate(allocations):
+                raw_quantity = (
+                    Fraction(leg_notional) * share
+                    / (Fraction(price) * Fraction(spec.quanto_multiplier))
+                )
+                quantity = raw_quantity.numerator // raw_quantity.denominator
                 if quantity < max(1, minimum):
                     LOGGER.warning(
                         "entry point skipped below minimum signal=%s step=%s price=%s",
