@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -113,6 +114,39 @@ class FakeGate:
 
 
 class EntryGridAllocationTests(unittest.TestCase):
+    def test_hundred_points_are_uniform_and_ignore_first_share_on_both_sides(self):
+        for side in (Side.LONG, Side.SHORT):
+            for first_pct in (Decimal("0"), Decimal("25"), Decimal("75"), Decimal("100")):
+                with self.subTest(side=side, first_pct=first_pct):
+                    result = _entry_grid_allocations(
+                        Decimal("79000"), Decimal("81000"), 100,
+                        Decimal("0.1"), side, first_pct,
+                    )
+                    self.assertEqual(100, len(result))
+                    self.assertEqual(Decimal("79000"), result[0][0])
+                    self.assertEqual(Decimal("81000"), result[-1][0])
+                    self.assertEqual([Fraction(1, 100)] * 100, [share for _, share in result])
+                    self.assertEqual(Fraction(1), sum(share for _, share in result))
+
+    def test_hundred_point_tick_collisions_preserve_merged_uniform_shares(self):
+        for side in (Side.LONG, Side.SHORT):
+            result = _entry_grid_allocations(
+                Decimal("100"), Decimal("100.1"), 100,
+                Decimal("0.1"), side, Decimal("75"),
+            )
+            self.assertEqual(((Decimal("100"), Fraction(1, 2)),
+                              (Decimal("100.1"), Fraction(1, 2))), result)
+
+    def test_neighboring_counts_keep_the_configured_first_share(self):
+        for count in (99, 101):
+            for side in (Side.LONG, Side.SHORT):
+                result = _entry_grid_allocations(
+                    Decimal("79000"), Decimal("81000"), count,
+                    Decimal("0.1"), side, Decimal("75"),
+                )
+                first = result[-1] if side is Side.LONG else result[0]
+                self.assertEqual(Fraction(3, 4), first[1])
+
     def test_rounding_collisions_merge_their_shares_without_losing_allocation(self):
         for side, shares in ((Side.LONG, (Decimal("0.375"), Decimal("0.625"))),
                              (Side.SHORT, (Decimal("0.25"), Decimal("0.75")))):
@@ -447,6 +481,47 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(["20", "25", "20", "20", "15"],
                                  [leg["weight_pct"] for leg in state.get_signal(2000)["entries"]])
                 state.close()
+
+    async def test_hundred_point_grid_places_uniform_orders_for_every_leg_and_side(self):
+        original = self.five_leg_actions()[0]
+        for side in (Side.LONG, Side.SHORT):
+            with self.subTest(side=side):
+                gate = FakeGate()
+                state = StateStore(Path(self.temp.name) / f"uniform-100-{side.value}.json")
+                executor = ActionExecutor(gate, state, replace(
+                    self.executor.config, grid_points=100, first_order_weight_pct=Decimal("75"),
+                ))
+                result = await executor.execute_many((replace(original, side=side),))
+                self.assertEqual("executed", result[0].status)
+                orders = [data for name, data in gate.calls if name == "create_futures_order"]
+                self.assertEqual(500, len(orders))
+                for leg_index, weight in enumerate((20, 25, 20, 20, 15)):
+                    leg_orders = orders[leg_index * 100:(leg_index + 1) * 100]
+                    self.assertEqual(Decimal("79000"), leg_orders[0]["price"])
+                    self.assertEqual(Decimal("81000"), leg_orders[-1]["price"])
+                    for order in leg_orders:
+                        expected = int(Decimal("960") * weight / 100 * 10 / 100
+                                       / (order["price"] * Decimal("0.0001")))
+                        self.assertEqual(expected if side is Side.LONG else -expected, order["size"])
+                state.close()
+
+    async def test_hundred_point_plan_ignores_first_share_changes_without_replacing_orders(self):
+        actions = self.five_leg_actions()
+        executor = ActionExecutor(self.gate, self.state, replace(
+            self.executor.config, grid_points=100,
+        ))
+        await executor.execute_many(actions)
+        prior_hash = self.state.get_signal(2000)["plan_hash"]
+        self.gate.calls.clear()
+        changed = ActionExecutor(self.gate, self.state, replace(
+            executor.config, first_order_weight_pct=Decimal("75"),
+        ))
+        with patch.object(self.state, "is_recent_action", return_value=False):
+            result = await changed.execute_many(actions)
+        self.assertEqual("unchanged", result[0].status)
+        self.assertEqual(prior_hash, self.state.get_signal(2000)["plan_hash"])
+        self.assertFalse(any(name in {"create_futures_order", "cancel_futures_order"}
+                             for name, _ in self.gate.calls))
 
     async def test_one_and_two_point_grids_ignore_first_weight_for_both_sides(self):
         original = self.five_leg_actions()[0]
