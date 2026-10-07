@@ -153,9 +153,7 @@ def _entry_grid_allocations(
 
     distance = (top - bottom) / Decimal(count - 1)
     first_index = count - 1 if side is Side.LONG else 0
-    first_share = (
-        Fraction(1, count) if count == 100 else Fraction(first_order_weight_pct) / 100
-    )
+    first_share = Fraction(first_order_weight_pct) / 100
     other_share = (1 - first_share) / (count - 1)
     allocations: dict[Decimal, Fraction] = {}
     for index in range(count):
@@ -293,7 +291,7 @@ class ActionExecutor:
         plan_json = action_json(action)
         first_weight = (
             str(self.config.first_order_weight_pct.normalize())
-            if self.config.grid_points >= 3 and self.config.grid_points != 100 else "uniform"
+            if self.config.grid_points >= 3 else "uniform"
         )
         plan_json += f"|ENTRY_GRID:{self.config.grid_points}:{first_weight}"
         plan_hash = hashlib.sha256(plan_json.encode("utf-8")).hexdigest()
