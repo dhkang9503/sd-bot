@@ -377,6 +377,7 @@ def _is_full_close(text: str) -> bool:
         r"시장가(?:에|로)?\s*(?:다\s*)?(?:던져|던지|탈출)",
         r"(?:나머지|싹다)\s*시장가(?:로)?\s*(?:다\s*)?(?:터|던)",
         r"다\s*털어버리자",
+        r"시장가(?:로)?\s*(?:전량\s*)?손절\s*ㄱ+\s*[!?.~]*$",
         r"손절\s*치겠음\s*무포지션",
     )
     return any(re.search(pattern, text) for pattern in patterns)
@@ -421,7 +422,7 @@ def parse_message(
         re.IGNORECASE,
     )
     unsupported_action = re.search(
-        r"시장가.*익절|전량.*익절|남은.*익절|최종익절|반익|"
+        r"시장가.*(?:익절|손절)|전량.*익절|남은.*익절|최종익절|반익|"
         r"진입(?:가격)?\s*.*수정|폐기|취소",
         normalized,
     )

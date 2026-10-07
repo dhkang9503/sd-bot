@@ -574,6 +574,66 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("CLOSED", self.state.get_signal(814)["status"])
         self.assertEqual("executed", result[0].status)
 
+    async def test_market_stop_closes_long_and_short_btc_after_cancelling_bot_orders(self):
+        for side, size in ((Side.LONG, "10"), (Side.SHORT, "-10")):
+            with self.subTest(side=side):
+                gate = FakeGate()
+                state = StateStore(Path(self.temp.name) / f"stop-{side.value}.json")
+                executor = ActionExecutor(gate, state, self.executor.config)
+                entry = replace(self.five_leg_actions()[0], side=side)
+                await executor.execute_many((entry,))
+                gate.positions["BTCUSDT"] = {
+                    "size": size, "entry_price": "80000", "mark_price": "80000",
+                }
+                gate.positions["ETHUSDT"] = {
+                    "size": "20", "entry_price": "2000", "mark_price": "2000",
+                }
+                await executor.execute_many(parse_record({"id": 3000, "text": "비트 손절가 78000"}))
+                await executor.execute_many(parse_record({"id": 3001, "text": "비트 익절가 82000"}))
+                state.add_order("eth-entry", None, "ETHUSDT", "ENTRY", "eth-entry")
+                gate.open_futures_orders["ETHUSDT"]["eth-entry"] = {"id": "eth-entry"}
+                gate.calls.clear()
+
+                actions = parse_record({"id": 3002, "text": "비트 시장가 손절 ㄱㄱㄱ"})
+                result = await executor.execute_many(actions)
+
+                self.assertEqual("executed", result[0].status)
+                mutations = [(name, data) for name, data in gate.calls if name in {
+                    "cancel_futures_order", "cancel_price_order", "create_futures_order",
+                }]
+                self.assertEqual(20, sum(name == "cancel_futures_order" for name, _ in mutations))
+                self.assertEqual(2, sum(name == "cancel_price_order" for name, _ in mutations))
+                self.assertEqual(1, sum(name == "create_futures_order" for name, _ in mutations))
+                self.assertEqual("create_futures_order", mutations[-1][0])
+                order = mutations[-1][1]
+                self.assertEqual("BTCUSDT", order["symbol"])
+                self.assertEqual(0, order["size"])
+                self.assertEqual(Decimal("0"), order["price"])
+                self.assertEqual("ioc", order["tif"])
+                self.assertTrue(order["close"])
+                self.assertTrue(order["reduce_only"])
+                self.assertEqual("0", gate.positions["BTCUSDT"]["size"])
+                self.assertEqual("20", gate.positions["ETHUSDT"]["size"])
+                self.assertEqual([], state.open_orders(symbols=("BTCUSDT",)))
+                self.assertEqual(1, len(state.open_orders(symbols=("ETHUSDT",))))
+                self.assertIn("eth-entry", gate.open_futures_orders["ETHUSDT"])
+                self.assertEqual("CLOSED", state.get_signal(2000)["status"])
+                gate.calls.clear()
+                repeated = await executor.execute_many(actions)
+                self.assertEqual("duplicate", repeated[0].status)
+                self.assertEqual([], gate.calls)
+                state.close()
+
+    async def test_market_stop_without_btc_position_does_not_place_orders(self):
+        self.gate.positions["ETHUSDT"]["size"] = "20"
+        result = await self.executor.execute_many(parse_record({
+            "id": 3002, "text": "비트 시장가 손절 ㄱㄱㄱ",
+        }))
+        self.assertEqual("executed", result[0].status)
+        self.assertEqual("closed 0 positions", result[0].detail)
+        self.assertEqual([], self.gate.calls)
+        self.assertEqual("20", self.gate.positions["ETHUSDT"]["size"])
+
     async def test_message_1229_halves_btc_then_sets_breakeven_without_touching_eth(self):
         self.gate.positions["BTCUSDT"] = {
             "size": "10", "entry_price": "80000", "mark_price": "81000",

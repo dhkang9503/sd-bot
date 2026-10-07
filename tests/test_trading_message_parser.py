@@ -93,6 +93,45 @@ class EntryMessageTests(unittest.TestCase):
 
 
 class CloseMessageTests(unittest.TestCase):
+    def test_market_stop_command_closes_all_btc(self):
+        for text in (
+            "비트 시장가 손절 ㄱㄱㄱ", "비트 시장가손절ㄱㄱㄱ",
+            "비트코인 시장가로 전량 손절 ㄱㄱ!!!",
+        ):
+            with self.subTest(text=text):
+                actions = parse_message(text, message_id=3002)
+                self.assertEqual(1, len(actions))
+                action = actions[0]
+                self.assertEqual(ActionType.CLOSE_MARKET, action.type)
+                self.assertEqual(("BTCUSDT",), action.symbols)
+                self.assertEqual(TargetKind.SYMBOLS, action.target)
+                self.assertEqual(Decimal("1"), action.fraction)
+                self.assertEqual("STOP_LOSS", action.reason)
+
+    def test_market_stop_reply_targets_the_referenced_signal(self):
+        action = parse_message(
+            "비트 시장가 손절 ㄱㄱㄱ", message_id=3002, reply_to_message_id=2000,
+        )[0]
+        self.assertEqual(ActionType.CLOSE_MARKET, action.type)
+        self.assertEqual(TargetKind.SIGNAL, action.target)
+        self.assertEqual(2000, action.signal_id)
+        self.assertEqual(("BTCUSDT",), action.symbols)
+
+    def test_market_stop_reports_and_future_plans_do_not_close(self):
+        for text in (
+            "비트 시장가 손절 예정", "비트 시장가 손절했음",
+            "비트 시장가 손절 ㄱㄱㄱ 할 수도 있음", "비트 시장가 손절가 대기",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(ActionType.NOOP, parse_message(text)[0].type)
+
+    def test_market_stop_for_unsupported_assets_requires_review(self):
+        for text in ("솔라나 시장가 손절 ㄱㄱㄱ", "SOL 시장가 손절 ㄱㄱㄱ"):
+            with self.subTest(text=text):
+                action = parse_message(text)[0]
+                self.assertEqual(ActionType.REVIEW_REQUIRED, action.type)
+                self.assertEqual("UNSUPPORTED_SYMBOL", action.reason)
+
     def test_message_1229_partial_close_and_breakeven(self):
         actions = parse_record({"id": 1229, "text": "비트 반익반본 ㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱㄱ"})
         self.assertEqual(
@@ -285,6 +324,7 @@ class CancelAndControlMessageTests(unittest.TestCase):
 
     def test_eth_keyword_skips_whole_message_including_btc_commands(self):
         for text in ("이더 시장가익절", "비트 이더 반익반본", "비트 시장가익절\n이더는 대기",
+                     "이더 시장가 손절 ㄱㄱㄱ", "비트 시장가 손절 ㄱㄱㄱ\n이더는 대기",
                      "이더리움 롱 10배\n1차매수 1900~2000 비중20%"):
             with self.subTest(text=text):
                 self.assertEqual((), parse_message(text, message_id=3000))
