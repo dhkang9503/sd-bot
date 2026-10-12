@@ -179,7 +179,9 @@ class ActionExecutor:
         # Serial execution keeps cancellation, closing, and replacement atomic here.
         self._lock = asyncio.Lock()
 
-    async def execute_many(self, actions: tuple[Action, ...]) -> list[ExecutionResult]:
+    async def execute_many(
+        self, actions: tuple[Action, ...], *, restore_entry: bool = False,
+    ) -> list[ExecutionResult]:
         results: list[ExecutionResult] = []
         async with self._lock:
             should_reconcile = self.config.live_trading and any(
@@ -189,7 +191,7 @@ class ActionExecutor:
             if should_reconcile:
                 await self._reconcile_exchange_state()
             for action in actions:
-                results.append(await self._execute_locked(action))
+                results.append(await self._execute_locked(action, restore_entry=restore_entry))
         return results
 
     async def resume_entry_amendments(self) -> None:
@@ -245,7 +247,7 @@ class ActionExecutor:
             summary["closed_signals"],
         )
 
-    async def _execute_locked(self, action: Action) -> ExecutionResult:
+    async def _execute_locked(self, action: Action, *, restore_entry: bool = False) -> ExecutionResult:
         if action.type is ActionType.NOOP:
             return ExecutionResult(action.type, "ignored", action.reason or "noop")
         if action.type is ActionType.REVIEW_REQUIRED:
@@ -257,13 +259,14 @@ class ActionExecutor:
             return ExecutionResult(action.type, "review", action.reason or "review required")
 
         fingerprint = hashlib.sha256(action_json(action).encode("utf-8")).hexdigest()
-        if self.state.is_recent_action(
+        recovering_entry = restore_entry and action.type is ActionType.UPSERT_ENTRY_PLAN
+        if not recovering_entry and self.state.is_recent_action(
             fingerprint, self.config.duplicate_window_seconds
         ):
             return ExecutionResult(action.type, "duplicate", "recent duplicate action")
 
         if action.type is ActionType.UPSERT_ENTRY_PLAN:
-            result = await self._upsert_entry(action)
+            result = await self._upsert_entry(action, restore_entry=restore_entry)
         elif action.type is ActionType.CANCEL_ENTRY_PLAN:
             result = await self._cancel_entry(action)
         elif action.type is ActionType.CLOSE_MARKET:
@@ -276,7 +279,7 @@ class ActionExecutor:
         self.state.remember_action(fingerprint)
         return result
 
-    async def _upsert_entry(self, action: Action) -> ExecutionResult:
+    async def _upsert_entry(self, action: Action, *, restore_entry: bool = False) -> ExecutionResult:
         if (
             action.signal_id is None
             or len(action.symbols) != 1
@@ -312,13 +315,21 @@ class ActionExecutor:
         plan_json += f"|ENTRY_GRID:{self.config.grid_points}:{first_weight}"
         plan_hash = hashlib.sha256(plan_json.encode("utf-8")).hexdigest()
         previous = self.state.get_signal(action.signal_id)
+        if previous and not restore_entry and (
+            previous.get("entry_edit_disabled")
+            or (previous.get("account_total_at_entry") is not None
+                and previous["status"] in {"CLOSED", "CANCELLED"})
+        ):
+            raise ExecutionRejected("entry plan was cancelled by an exit or already terminated")
         pending = self.state.entry_amendments()
         if (previous and previous.get("last_entry_revision_hash", previous["plan_hash"]) == plan_hash
                 and previous["status"] in {"ACTIVE", "PARTIAL"}
+                and not previous.get("entry_edit_disabled")
                 and str(action.signal_id) not in pending):
             return ExecutionResult(action.type, "unchanged", f"signal {action.signal_id}")
 
         if (self.config.live_trading and previous and previous["status"] in {"ACTIVE", "PARTIAL"}
+                and not previous.get("entry_edit_disabled")
                 and previous.get("account_total_at_entry") is not None):
             detail = await EntryAmender(self).amend(action, plan_hash)
             return ExecutionResult(action.type, "executed", detail)
@@ -523,11 +534,22 @@ class ActionExecutor:
         return ExecutionResult(action.type, "executed", f"cancelled {count} entry orders")
 
     async def _close_market(self, action: Action) -> ExecutionResult:
-        symbols = await self._resolve_symbols(action, require_position=True)
+        # A market exit ends the entry plan even if its limits never filled.
+        # ALL_ACTIVE historically also closes live supported positions without
+        # stored signals. Preserve that scope while including pending plans.
+        symbols = await self._resolve_symbols(action, require_position=False)
+        if action.target is TargetKind.ALL_ACTIVE:
+            symbols = SUPPORTED_SYMBOLS
         fraction = action.fraction or Decimal("1")
         if fraction <= 0 or fraction > 1:
             raise ExecutionRejected(f"invalid close fraction: {fraction}")
         if not self.config.live_trading:
+            if action.signal_id is not None:
+                self.state.patch_signal(action.signal_id, entry_edit_disabled=True)
+            else:
+                for signal in self.state.active_signals():
+                    if signal["symbol"] in symbols:
+                        self.state.patch_signal(signal["signal_id"], entry_edit_disabled=True)
             if fraction >= 1:
                 self._mark_signals(symbols, action.signal_id, "CLOSED")
             else:
@@ -535,20 +557,58 @@ class ActionExecutor:
             return ExecutionResult(action.type, "dry-run", ",".join(symbols) or "no position")
 
         closed = 0
+        cancelled = 0
         for symbol in symbols:
-            position = await self.gateway.get_position(symbol)
-            size = _decimal_field(position, "size")
-            if size == 0:
-                continue
-            for signal in self.state.active_signals():
-                if signal["symbol"] == symbol and (action.signal_id is None or signal["signal_id"] == action.signal_id):
-                    self.state.patch_signal(signal["signal_id"], entry_edit_disabled=True)
-                    await EntryAmender(self).abandon(signal["signal_id"])
-            await self._cancel_stored_orders(
+            active = self.state.active_signal_for_symbol(symbol)
+            referenced = self.state.get_signal(action.signal_id) if action.signal_id is not None else None
+            if referenced:
+                signals = {referenced["signal_id"]: referenced}
+            else:
+                signals = {signal["signal_id"]: signal for signal in self.state.active_signals()
+                           if signal["symbol"] == symbol}
+                # Include owners of leftover orders / interrupted replacements,
+                # even if reconciliation already marked their signal closed.
+                owners = {order["signal_id"] for order in self.state.open_orders(
+                    symbols=(symbol,), kinds=("ENTRY", "STOP", "TP"),
+                ) if order["signal_id"] is not None}
+                owners.update(journal["signal_id"] for journal in self.state.entry_amendments().values()
+                              if journal["symbol"] == symbol)
+                for signal_id in owners:
+                    signal = self.state.get_signal(signal_id)
+                    if signal is not None and signal["symbol"] == symbol:
+                        signals[signal_id] = signal
+            # A delayed reply to an ended signal must not close a newer position.
+            target_has_pending = action.signal_id is not None and (
+                bool(self.state.open_orders(signal_id=action.signal_id, kinds=("ENTRY",)))
+                or str(action.signal_id) in self.state.entry_amendments()
+            )
+            can_close_position = action.signal_id is None or (
+                referenced is not None
+                and (referenced["status"] in {"ACTIVE", "PARTIAL"} or target_has_pending)
+                and (active is None or active["signal_id"] == action.signal_id)
+            )
+            for signal in signals.values():
+                self.state.patch_signal(signal["signal_id"], entry_edit_disabled=True)
+                await EntryAmender(self).abandon(signal["signal_id"])
+            cancelled_here = await self._cancel_stored_orders(
                 signal_id=action.signal_id,
                 symbols=(symbol,),
                 kinds=("ENTRY", "STOP", "TP"),
             )
+            cancelled += cancelled_here
+            # Limits can fill between the initial snapshot and their DELETEs.
+            # Read size only after cancellation, including for a partial exit.
+            position = await self.gateway.get_position(symbol)
+            size = _decimal_field(position, "size")
+            LOGGER.info(
+                "exit cleanup message=%s signal=%s symbol=%s cancelled=%s position_size=%s fraction=%s",
+                action.source_message_id, action.signal_id, symbol, cancelled_here, size, fraction,
+            )
+            if size == 0 or not can_close_position:
+                self._mark_signals((symbol,), action.signal_id, "CLOSED")
+                for signal_id in signals:
+                    self.state.set_signal_status(signal_id, "CLOSED")
+                continue
             if fraction >= 1:
                 order_size = 0
                 close = True
@@ -571,10 +631,13 @@ class ActionExecutor:
                 margin_mode=self.config.margin_mode,
             )
             closed += 1
-            self.state.set_symbol_signals_status(
-                symbol, "CLOSED" if fraction >= 1 else "PARTIAL"
+            self._mark_signals(
+                (symbol,), action.signal_id, "CLOSED" if fraction >= 1 else "PARTIAL"
             )
-        return ExecutionResult(action.type, "executed", f"closed {closed} positions")
+        detail = f"closed {closed} positions"
+        if cancelled:
+            detail += f"; cancelled {cancelled} orders"
+        return ExecutionResult(action.type, "executed", detail)
 
     async def _set_trigger(self, action: Action) -> ExecutionResult:
         symbols = await self._resolve_symbols(action, require_position=True)

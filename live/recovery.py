@@ -77,7 +77,9 @@ async def recover_startup_message(path: Path, executor: ActionExecutor) -> None:
             LOGGER.info("DRY-RUN startup recovery parsed only; file retained")
             return
 
-        results = await executor.execute_many(actions)
+        # A deliberate recovery file may restore a terminated plan; Telegram
+        # edits/re-deliveries are never allowed to reopen that same signal.
+        results = await executor.execute_many(actions, restore_entry=True)
         LOGGER.info(
             "startup recovery actions=%s",
             [f"{result.action_type.value}:{result.status}" for result in results],

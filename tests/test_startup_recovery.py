@@ -128,6 +128,19 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1245, self.state.active_signals()[0]["signal_id"])
         self.assertFalse(self.path.exists())
 
+    async def test_explicit_recovery_can_restore_just_terminated_signal(self):
+        text = RECOVERY_TEXT.strip('"').replace("**", "").replace("\\~", "~")
+        await self.executor.execute_many(parse_message(text, message_id=1245))
+        await self.executor.execute_many(parse_message("비트 시장가 익절 ㄱㄱ", message_id=1246))
+        self.assertEqual("CLOSED", self.state.get_signal(1245)["status"])
+        self.assertTrue(self.state.get_signal(1245)["entry_edit_disabled"])
+        self.write_message()
+        await recover_startup_message(self.path, self.executor)
+        self.assertFalse(self.path.exists())
+        self.assertEqual("ACTIVE", self.state.get_signal(1245)["status"])
+        self.assertFalse(self.state.get_signal(1245).get("entry_edit_disabled", False))
+        self.assertEqual(20, len(self.state.open_orders(signal_id=1245, kinds=("ENTRY",))))
+
     async def test_dry_run_only_previews_without_consuming_file_or_poisoning_state(self):
         self.write_message()
         dry_executor = ActionExecutor(self.gate, self.state, replace(self.config, live_trading=False))
