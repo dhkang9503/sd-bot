@@ -157,7 +157,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], self.gate.calls)
 
     async def test_excluded_keywords_bypass_parser_in_recovery(self):
-        for word in ("조쿠", "좆쿠", "이더"):
+        for word in ("조쿠", "좆쿠"):
             self.write_message(f"{word}\n{RECOVERY_TEXT}")
             with patch("live.recovery.parse_message") as parser, self.assertLogs(
                 "live.recovery", level="WARNING"
@@ -166,6 +166,15 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
             parser.assert_not_called()
             self.assertTrue(self.path.exists())
         self.assertEqual([], self.gate.calls)
+
+    async def test_eth_entry_recovery_places_orders_and_deletes_file(self):
+        self.write_message("이더리움 롱 10배\n1차매수 1900~2000 비중20%")
+        await recover_startup_message(self.path, self.executor)
+        self.assertFalse(self.path.exists())
+        orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
+        self.assertEqual(4, len(orders))
+        self.assertTrue(all(order["symbol"] == "ETHUSDT" for order in orders))
+        self.assertEqual("ETHUSDT", self.state.active_signals()[0]["symbol"])
 
     async def test_malformed_entry_cannot_execute_accidental_close(self):
         self.gate.positions["BTCUSDT"]["size"] = "126"
