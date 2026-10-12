@@ -12,6 +12,7 @@ from typing import Any, Protocol
 
 from .gateio_client import ContractSpec, GateIOError
 from .state_store import StateStore, action_json
+from .entry_amendment import EntryAmender, entry_policy
 from .trading_message_parser import (
     Action,
     ActionType,
@@ -75,6 +76,8 @@ class Gateway(Protocol):
     async def get_open_price_orders(
         self, symbol: str
     ) -> list[dict[str, Any]]: ...
+
+    async def get_futures_order(self, order_id: str) -> dict[str, Any]: ...
 
     async def create_futures_order(self, **kwargs: Any) -> dict[str, Any]: ...
 
@@ -189,6 +192,17 @@ class ActionExecutor:
                 results.append(await self._execute_locked(action))
         return results
 
+    async def resume_entry_amendments(self) -> None:
+        if not self.config.live_trading or not self.state.entry_amendments():
+            return
+        async with self._lock:
+            await self._reconcile_exchange_state()
+            for signal_id in self.state.entry_amendments():
+                try:
+                    await EntryAmender(self).resume(int(signal_id))
+                except Exception:
+                    LOGGER.exception("entry amendment recovery requires review signal=%s", signal_id)
+
     async def _reconcile_exchange_state(self) -> None:
         async def load_symbol(
             symbol: str,
@@ -210,6 +224,11 @@ class ActionExecutor:
             positions[symbol] = position
             open_futures_order_ids.update(_order_ids(futures_orders))
             open_price_order_ids.update(_order_ids(price_orders))
+            by_id = {str(order.get("id_string") or order.get("id")): order for order in futures_orders}
+            for stored in self.state.open_orders(symbols=(symbol,), kinds=("ENTRY",)):
+                snapshot = by_id.get(str(stored.get("gate_order_id")))
+                if snapshot is not None:
+                    self.state.observe_entry_order(stored["local_id"], snapshot)
 
         summary = self.state.reconcile_exchange(
             positions=positions,
@@ -285,9 +304,6 @@ class ActionExecutor:
         requested_allocation = sum(
             (leg.weight_pct for leg in action.entries), Decimal("0")
         )
-        if requested_allocation > 100:
-            raise ExecutionRejected("entry weights exceed 100%")
-
         plan_json = action_json(action)
         first_weight = (
             str(self.config.first_order_weight_pct.normalize())
@@ -296,8 +312,20 @@ class ActionExecutor:
         plan_json += f"|ENTRY_GRID:{self.config.grid_points}:{first_weight}"
         plan_hash = hashlib.sha256(plan_json.encode("utf-8")).hexdigest()
         previous = self.state.get_signal(action.signal_id)
-        if previous and previous["plan_hash"] == plan_hash and previous["status"] == "ACTIVE":
+        pending = self.state.entry_amendments()
+        if (previous and previous.get("last_entry_revision_hash", previous["plan_hash"]) == plan_hash
+                and previous["status"] in {"ACTIVE", "PARTIAL"}
+                and str(action.signal_id) not in pending):
             return ExecutionResult(action.type, "unchanged", f"signal {action.signal_id}")
+
+        if (self.config.live_trading and previous and previous["status"] in {"ACTIVE", "PARTIAL"}
+                and previous.get("account_total_at_entry") is not None):
+            detail = await EntryAmender(self).amend(action, plan_hash)
+            return ExecutionResult(action.type, "executed", detail)
+        if pending:
+            raise ExecutionRejected("entry replacement is pending; resolve it before a new entry plan")
+        if requested_allocation > 100:
+            raise ExecutionRejected("entry weights exceed 100%")
 
         active = self.state.active_signal_for_symbol(symbol)
         if active and active["signal_id"] != action.signal_id:
@@ -397,6 +425,8 @@ class ActionExecutor:
             plan_hash,
             account_total=account_total,
             planned_margin=requested_margin,
+            sizing_capital=usable_capital,
+            entry_policy=entry_policy(self.config),
         )
         return ExecutionResult(action.type, "executed", f"placed {order_count} entry orders")
 
@@ -467,7 +497,12 @@ class ActionExecutor:
                     symbol,
                     "ENTRY",
                     response.get("id_string") or response.get("id"),
+                    step=leg.step, grid_index=index, size=direction * quantity,
+                    price=str(price),
+                    take_profit=str(action.take_profit) if action.take_profit else None,
+                    stop_loss=str(action.stop_loss) if action.stop_loss else None,
                 )
+                self.state.observe_entry_order(local_id, response)
                 placed += 1
         return placed
 
@@ -477,6 +512,10 @@ class ActionExecutor:
             self._mark_signals(symbols, action.signal_id, "CANCELLED")
             return ExecutionResult(action.type, "dry-run", ",".join(symbols) or "no target")
 
+        for signal in self.state.active_signals():
+            if signal["symbol"] in symbols and (action.signal_id is None or signal["signal_id"] == action.signal_id):
+                self.state.patch_signal(signal["signal_id"], entry_edit_disabled=True)
+                await EntryAmender(self).abandon(signal["signal_id"])
         count = await self._cancel_stored_orders(
             signal_id=action.signal_id, symbols=symbols, kinds=("ENTRY",)
         )
@@ -501,6 +540,10 @@ class ActionExecutor:
             size = _decimal_field(position, "size")
             if size == 0:
                 continue
+            for signal in self.state.active_signals():
+                if signal["symbol"] == symbol and (action.signal_id is None or signal["signal_id"] == action.signal_id):
+                    self.state.patch_signal(signal["signal_id"], entry_edit_disabled=True)
+                    await EntryAmender(self).abandon(signal["signal_id"])
             await self._cancel_stored_orders(
                 signal_id=action.signal_id,
                 symbols=(symbol,),
@@ -639,7 +682,9 @@ class ActionExecutor:
                     if order["kind"] in {"STOP", "TP"}:
                         await self.gateway.cancel_price_order(gate_order_id)
                     else:
-                        await self.gateway.cancel_futures_order(gate_order_id)
+                        response = await self.gateway.cancel_futures_order(gate_order_id)
+                        if order["kind"] == "ENTRY" and isinstance(response, dict):
+                            self.state.observe_entry_order(order["local_id"], response)
                 except GateIOError as exc:
                     if exc.status != 404 and exc.label not in {
                         "ORDER_NOT_FOUND",

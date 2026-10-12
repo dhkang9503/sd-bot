@@ -16,7 +16,7 @@ from live.action_executor import (
     _execution_entry_plan,
     _entry_grid_allocations,
 )
-from live.gateio_client import ContractSpec
+from live.gateio_client import ContractSpec, GateIOError
 from live.state_store import StateStore
 from live.trading_message_parser import Side, parse_record
 
@@ -46,6 +46,7 @@ class FakeGate:
             "BTCUSDT": {},
             "ETHUSDT": {},
         }
+        self.futures_order_history: dict[str, dict[str, Any]] = {}
         self.open_price_orders: dict[str, dict[str, dict[str, Any]]] = {
             "BTCUSDT": {},
             "ETHUSDT": {},
@@ -78,6 +79,25 @@ class FakeGate:
     async def get_open_price_orders(self, symbol: str) -> list[dict[str, Any]]:
         return [dict(order) for order in self.open_price_orders[symbol].values()]
 
+    async def get_futures_order(self, order_id: str) -> dict[str, Any]:
+        for order in self.futures_order_history.values():
+            if order["id"] == str(order_id) or order["text"] == order_id:
+                return dict(order)
+        raise GateIOError(404, "ORDER_NOT_FOUND", order_id)
+
+    def fill_order(self, order_id: str, quantity: int | None = None) -> None:
+        order = self.futures_order_history[order_id]
+        symbol = order["symbol"]
+        left = abs(int(order["left"]))
+        filled = left if quantity is None else min(quantity, left)
+        direction = 1 if int(order["size"]) > 0 else -1
+        order["left"] = str(direction * (left - filled))
+        self.positions[symbol]["size"] = str(int(self.positions[symbol]["size"]) + direction * filled)
+        self.positions[symbol]["entry_price"] = str(order["price"])
+        if not left - filled:
+            order.update(status="finished", finish_as="filled")
+            self.open_futures_orders[symbol].pop(order_id, None)
+
     async def create_futures_order(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("create_futures_order", dict(kwargs)))
         if kwargs["price"] == 0:
@@ -91,13 +111,22 @@ class FakeGate:
         result = {"id": str(self.next_id)}
         self.next_id += 1
         if kwargs["price"] != 0:
-            self.open_futures_orders[kwargs["symbol"]][result["id"]] = dict(result)
+            order = {**kwargs, **result, "size": str(kwargs["size"]),
+                     "price": str(kwargs["price"]), "left": str(kwargs["size"]),
+                     "status": "open", "finish_as": None}
+            self.open_futures_orders[kwargs["symbol"]][result["id"]] = order
+            self.futures_order_history[result["id"]] = order
+            return dict(order)
         return result
 
     async def cancel_futures_order(self, order_id: str):
         self.calls.append(("cancel_futures_order", {"order_id": order_id}))
         for orders in self.open_futures_orders.values():
             orders.pop(str(order_id), None)
+        if str(order_id) in self.futures_order_history:
+            order = self.futures_order_history[str(order_id)]
+            order.update(status="finished", finish_as="cancelled")
+            return dict(order)
 
     async def create_price_order(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("create_price_order", dict(kwargs)))
@@ -500,7 +529,11 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(20, len(orders))
         self.assertTrue(all(order["symbol"] == "ETHUSDT" for order in orders))
         self.assertEqual([], [call for call in self.gate.calls if call[0].startswith("cancel_")])
-        self.assertEqual(btc_orders, self.state.open_orders(signal_id=481, kinds=("ENTRY",)))
+        self.assertEqual(
+            [(order["gate_order_id"], order["price"], order["size"]) for order in btc_orders],
+            [(order["gate_order_id"], order["price"], order["size"])
+             for order in self.state.open_orders(signal_id=481, kinds=("ENTRY",))],
+        )
         self.assertEqual("BTCUSDT", self.state.active_signal_for_symbol("BTCUSDT")["symbol"])
         self.assertEqual("ETHUSDT", self.state.active_signal_for_symbol("ETHUSDT")["symbol"])
 

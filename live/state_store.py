@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import copy
 import threading
 import time
 from dataclasses import asdict
@@ -23,6 +25,7 @@ def _empty_state() -> dict[str, Any]:
         "positions": {},
         "action_dedup": {},
         "last_reconciled_at": None,
+        "entry_amendments": {},
     }
 
 
@@ -49,7 +52,8 @@ class StateStore:
         # these fields. Add them in memory and persist them on the next change.
         data.setdefault("positions", {})
         data.setdefault("last_reconciled_at", None)
-        for key in ("events", "signals", "orders", "positions", "action_dedup"):
+        data.setdefault("entry_amendments", {})
+        for key in ("events", "signals", "orders", "positions", "action_dedup", "entry_amendments"):
             if not isinstance(data.get(key), dict):
                 raise RuntimeError(f"invalid trading state section: {key}")
         return data
@@ -181,6 +185,8 @@ class StateStore:
         *,
         account_total: Any | None = None,
         planned_margin: Any | None = None,
+        sizing_capital: Any | None = None,
+        entry_policy: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         if (
             action.signal_id is None
@@ -224,6 +230,11 @@ class StateStore:
                     if planned_margin is not None
                     else (previous or {}).get("planned_margin")
                 ),
+                "sizing_capital": str(sizing_capital) if sizing_capital is not None
+                    else (previous or {}).get("sizing_capital"),
+                "entry_policies": {
+                    str(leg.step): dict(entry_policy) for leg in action.entries
+                } if entry_policy is not None else (previous or {}).get("entry_policies", {}),
                 "plan_hash": plan_hash,
                 "status": "ACTIVE",
                 "updated_at": time.time(),
@@ -260,11 +271,13 @@ class StateStore:
         symbol: str,
         kind: str,
         gate_order_id: str | int | None,
+        **metadata: Any,
     ) -> None:
         now = time.time()
         with self._lock:
             previous = self._data["orders"].get(local_id)
             self._data["orders"][local_id] = {
+                **(previous if previous and previous.get("gate_order_id") == str(gate_order_id) else {}),
                 "local_id": local_id,
                 "signal_id": signal_id,
                 "symbol": symbol,
@@ -275,7 +288,82 @@ class StateStore:
                 "status": "OPEN",
                 "created_at": previous["created_at"] if previous else now,
                 "updated_at": now,
+                **metadata,
             }
+            self._save()
+
+    def entry_orders(self, signal_id: int) -> list[dict[str, Any]]:
+        """Include terminal orders: a leg stays frozen after its first fill."""
+        with self._lock:
+            return [dict(order) for order in self._data["orders"].values()
+                    if order["signal_id"] == signal_id and order["kind"] == "ENTRY"]
+
+    def get_order(self, local_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            order = self._data["orders"].get(local_id)
+            return dict(order) if order else None
+
+    def observe_entry_order(self, local_id: str, snapshot: Mapping[str, Any]) -> bool:
+        """Persist signed size and monotonic fill count from an identified Gate order."""
+        try:
+            size = Decimal(str(snapshot["size"]))
+            left = abs(Decimal(str(snapshot["left"])))
+            price = Decimal(str(snapshot["price"]))
+            if (not all(value.is_finite() for value in (size, left, price))
+                    or size == 0 or left > abs(size) or price <= 0
+                    or size != size.to_integral_value() or left != left.to_integral_value()
+                    or snapshot.get("status") not in {"open", "finished"}):
+                return False
+        except (KeyError, InvalidOperation, TypeError, ValueError):
+            return False
+        with self._lock:
+            order = self._data["orders"].get(local_id)
+            if order is None or order["kind"] != "ENTRY":
+                return False
+            snapshot_id = str(snapshot.get("id_string") or snapshot.get("id") or "")
+            if not snapshot_id or (order.get("gate_order_id")
+                                   and snapshot_id != str(order["gate_order_id"])):
+                return False
+            match = re.match(r"^sd-?\d+l(\d+)g", local_id)
+            if order.get("step") is None and match:
+                order["step"] = int(match.group(1))
+            changes = dict(
+                size=int(size), price=str(price), remaining_quantity=int(left),
+                filled_quantity=max(int(order.get("filled_quantity", 0)), int(abs(size) - left)),
+                fill_known=True, exchange_status=snapshot["status"],
+                finish_as=snapshot.get("finish_as"), gate_order_id=snapshot_id,
+                status="OPEN" if snapshot["status"] == "open" else "FINISHED",
+            )
+            changed = any(order.get(key) != value for key, value in changes.items())
+            order.update(changes)
+            for stored, remote in (("take_profit", "tpsl_tp_trigger_price"),
+                                   ("stop_loss", "tpsl_sl_trigger_price")):
+                if stored not in order and snapshot.get(remote):
+                    order[stored] = str(snapshot[remote])
+                    changed = True
+            if changed:
+                order["updated_at"] = time.time()
+                self._save()
+            return True
+
+    def patch_signal(self, signal_id: int, **changes: Any) -> None:
+        with self._lock:
+            signal = self._data["signals"].get(str(signal_id))
+            if signal is None:
+                raise ValueError(f"unknown signal: {signal_id}")
+            signal.update(changes, updated_at=time.time())
+            self._save()
+
+    def entry_amendments(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._data["entry_amendments"])
+
+    def save_entry_amendment(self, signal_id: int, amendment: dict[str, Any] | None) -> None:
+        with self._lock:
+            if amendment is None:
+                self._data["entry_amendments"].pop(str(signal_id), None)
+            else:
+                self._data["entry_amendments"][str(signal_id)] = copy.deepcopy(amendment)
             self._save()
 
     def open_orders(
@@ -375,7 +463,7 @@ class StateStore:
                     and order["signal_id"] == signal["signal_id"]
                     for order in self._data["orders"].values()
                 )
-                if position_size == 0 and not has_open_entry:
+                if position_size == 0 and not has_open_entry and str(signal["signal_id"]) not in self._data["entry_amendments"]:
                     signal.update(status="CLOSED", updated_at=now)
                     closed_signals += 1
 

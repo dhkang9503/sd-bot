@@ -93,5 +93,33 @@ class GateCrossMarginRequestTests(unittest.IsolatedAsyncioTestCase):
         body = client._request.await_args.kwargs["body"]
         self.assertEqual("cross", body["pos_margin_mode"])
 
+
+class GateEntryOrderQueryTests(unittest.IsolatedAsyncioTestCase):
+    def client(self):
+        return GateIOClient(api_key="test", api_secret="test", host="https://example.invalid")
+
+    async def test_open_orders_follow_last_id_beyond_100_records(self):
+        client = self.client()
+        batches = [[{"id": str(i)} for i in range(start, start+100)] for start in (1, 101)]
+        client._request = AsyncMock(side_effect=[*batches, [{"id": "201"}]])
+        result = await client.get_open_futures_orders("BTCUSDT")
+        self.assertEqual(201, len(result))
+        self.assertEqual([None, "100", "200"],
+                         [call.kwargs["params"].get("last_id") for call in client._request.await_args_list])
+
+    async def test_open_orders_reject_stuck_pagination(self):
+        client = self.client()
+        client._request = AsyncMock(return_value=[{"id": str(i)} for i in range(100)])
+        with self.assertRaisesRegex(RuntimeError, "pagination did not advance"):
+            await client.get_open_futures_orders("BTCUSDT")
+
+    async def test_order_detail_uses_read_only_id_or_client_text_lookup(self):
+        client = self.client()
+        client._request = AsyncMock(return_value={"id": "123", "size": "10", "left": "5"})
+        await client.get_futures_order("t-sdatest")
+        client._request.assert_awaited_once_with(
+            "GET", "/futures/usdt/orders/t-sdatest", private=True,
+        )
+
 if __name__ == "__main__":
     unittest.main()

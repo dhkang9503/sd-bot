@@ -212,19 +212,38 @@ class GateIOClient:
         return dict(data)
 
     async def get_open_futures_orders(self, symbol: str) -> list[dict[str, Any]]:
+        orders: dict[str, dict[str, Any]] = {}
+        last_id = None
+        while True:
+            params: dict[str, Any] = {
+                "contract": gate_contract(symbol), "status": "open", "limit": 100,
+            }
+            if last_id is not None:
+                params["last_id"] = last_id
+            data = await self._request(
+                "GET", f"/futures/{self.settle}/orders", params=params, private=True,
+            )
+            if not isinstance(data, list):
+                raise RuntimeError("Gate open futures orders response is not a list")
+            for order in data:
+                key = str(order.get("id_string") or order.get("id") or "")
+                if not key:
+                    raise RuntimeError("Gate futures order has no id")
+                orders[key] = dict(order)
+            if len(data) < 100:
+                return list(orders.values())
+            next_id = str(data[-1].get("id_string") or data[-1]["id"])
+            if next_id == last_id:
+                raise RuntimeError("Gate futures pagination did not advance")
+            last_id = next_id
+
+    async def get_futures_order(self, order_id: str) -> dict[str, Any]:
         data = await self._request(
-            "GET",
-            f"/futures/{self.settle}/orders",
-            params={
-                "contract": gate_contract(symbol),
-                "status": "open",
-                "limit": 100,
-            },
-            private=True,
+            "GET", f"/futures/{self.settle}/orders/{order_id}", private=True,
         )
-        if not isinstance(data, list):
-            raise RuntimeError("Gate open futures orders response is not a list")
-        return [dict(order) for order in data]
+        if not isinstance(data, dict):
+            raise RuntimeError("Gate futures order response is not an object")
+        return dict(data)
 
     async def get_open_price_orders(self, symbol: str) -> list[dict[str, Any]]:
         data = await self._request(
