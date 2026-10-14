@@ -75,7 +75,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
             leg_orders = orders[index * 4:(index + 1) * 4]
             point_count = 4
             for order in leg_orders:
-                expected = int(Decimal("960") * Decimal(weight) / 100 * 10 / point_count
+                expected = int(Decimal("960") * Decimal(weight) / 100 * 12 / point_count
                                / (order["price"] * Decimal("0.0001")))
                 self.assertEqual(expected, order["size"])
 
@@ -96,7 +96,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
         self.assertEqual(100, len(orders))
         self.assertEqual(Decimal("86500"), orders[19]["price"])
-        self.assertEqual(55, orders[19]["size"])
+        self.assertEqual(66, orders[19]["size"])
         self.assertTrue(all(order["signal_id"] == 1245 for order in self.state.open_orders()))
 
     async def test_externally_closed_previous_signal_is_reconciled_before_recovery(self):

@@ -90,7 +90,7 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
         edit = self.modified(2, weights={2: "20"})
         await self.executor.execute_many((edit,))
         for order in self.calls("create_futures_order"):
-            expected = int(Decimal("960") * Decimal("0.20") * 10 / 4
+            expected = int(Decimal("960") * Decimal("0.20") * 12 / 4
                            / (order["price"] * Decimal("0.0001")))
             self.assertEqual(expected, order["size"])
         self.assertEqual("95", self.state.get_signal(2000)["allocation_pct"])
@@ -463,9 +463,11 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
             await self.executor.execute_many((self.modified(2),))
         self.gate.create_futures_order = create
         with self.assertLogs("live.entry_amendment", level="ERROR"):
-            await self.executor.execute_many(parse_message("비트 시장가 손절 ㄱㄱㄱ", message_id=3000))
+            with self.assertRaisesRegex(ExecutionRejected, "cleanup is incomplete"):
+                await self.executor.execute_many(parse_message("비트 시장가 손절 ㄱㄱㄱ", message_id=3000))
         self.assertEqual("0", self.gate.positions["BTCUSDT"]["size"])
         self.assertTrue(self.state.entry_amendments()["2000"]["abandoned"])
+        self.assertTrue(self.state.market_exits())
         self.gate.calls.clear()
         with self.assertLogs("live.action_executor", level="ERROR"):
             await self.executor.resume_entry_amendments()

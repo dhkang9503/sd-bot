@@ -125,7 +125,7 @@ class ExitCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("0", self.gate.positions["BTCUSDT"]["size"])
         self.assertEqual("create_futures_order", self.gate.calls[-1][0])
 
-    async def test_partial_exit_uses_post_cancel_size(self):
+    async def test_partial_exit_preserves_initial_remaining_size_after_cancel_race(self):
         await self.start()
         self.gate.positions["BTCUSDT"]["size"] = "10"
         cancel = self.gate.cancel_futures_order
@@ -141,8 +141,8 @@ class ExitCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.gate.cancel_futures_order = fill_before_cancel
         action = replace(parse_message("비트 시장가 익절 ㄱㄱ", message_id=2000)[0], fraction=Decimal("0.5"))
         await self.executor.execute_many((action,))
-        self.assertEqual(-6, self.calls("create_futures_order")[0]["size"])
-        self.assertEqual("7", self.gate.positions["BTCUSDT"]["size"])
+        self.assertEqual([-5, -3], [order["size"] for order in self.calls("create_futures_order")])
+        self.assertEqual("5", self.gate.positions["BTCUSDT"]["size"])
         self.assertEqual("PARTIAL", self.state.get_signal(1000)["status"])
 
     async def test_closed_message_edit_cannot_reopen_after_restart(self):

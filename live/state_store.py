@@ -26,6 +26,7 @@ def _empty_state() -> dict[str, Any]:
         "action_dedup": {},
         "last_reconciled_at": None,
         "entry_amendments": {},
+        "market_exits": {},
     }
 
 
@@ -53,7 +54,8 @@ class StateStore:
         data.setdefault("positions", {})
         data.setdefault("last_reconciled_at", None)
         data.setdefault("entry_amendments", {})
-        for key in ("events", "signals", "orders", "positions", "action_dedup", "entry_amendments"):
+        data.setdefault("market_exits", {})
+        for key in ("events", "signals", "orders", "positions", "action_dedup", "entry_amendments", "market_exits"):
             if not isinstance(data.get(key), dict):
                 raise RuntimeError(f"invalid trading state section: {key}")
         return data
@@ -187,6 +189,7 @@ class StateStore:
         planned_margin: Any | None = None,
         sizing_capital: Any | None = None,
         entry_policy: dict[str, Any] | None = None,
+        source_leverage: int | None = None,
     ) -> dict[str, Any] | None:
         if (
             action.signal_id is None
@@ -202,6 +205,7 @@ class StateStore:
                 "symbol": action.symbols[0],
                 "side": action.side.value,
                 "leverage": action.leverage,
+                "source_leverage": source_leverage if source_leverage is not None else action.leverage,
                 "allocation_pct": str(
                     sum((leg.weight_pct for leg in action.entries), start=0)
                 ),
@@ -358,6 +362,18 @@ class StateStore:
         with self._lock:
             return copy.deepcopy(self._data["entry_amendments"])
 
+    def market_exits(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._data["market_exits"])
+
+    def save_market_exit(self, fingerprint: str, journal: dict[str, Any] | None) -> None:
+        with self._lock:
+            if journal is None:
+                self._data["market_exits"].pop(fingerprint, None)
+            else:
+                self._data["market_exits"][fingerprint] = copy.deepcopy(journal)
+            self._save()
+
     def save_entry_amendment(self, signal_id: int, amendment: dict[str, Any] | None) -> None:
         with self._lock:
             if amendment is None:
@@ -463,7 +479,12 @@ class StateStore:
                     and order["signal_id"] == signal["signal_id"]
                     for order in self._data["orders"].values()
                 )
-                if position_size == 0 and not has_open_entry and str(signal["signal_id"]) not in self._data["entry_amendments"]:
+                has_pending_exit = any(
+                    signal["signal_id"] in target["signal_ids"] and not target["done"]
+                    for journal in self._data["market_exits"].values()
+                    for target in journal["targets"]
+                )
+                if position_size == 0 and not has_open_entry and not has_pending_exit and str(signal["signal_id"]) not in self._data["entry_amendments"]:
                     signal.update(status="CLOSED", updated_at=now)
                     closed_signals += 1
 

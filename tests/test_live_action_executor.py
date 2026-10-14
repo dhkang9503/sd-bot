@@ -107,6 +107,8 @@ class FakeGate:
                 new_size = Decimal("0")
             else:
                 new_size = old_size + Decimal(kwargs["size"])
+                if kwargs.get("reduce_only") and old_size * new_size < 0:
+                    new_size = Decimal("0")
             self.positions[symbol]["size"] = str(new_size)
         result = {"id": str(self.next_id)}
         self.next_id += 1
@@ -117,7 +119,10 @@ class FakeGate:
             self.open_futures_orders[kwargs["symbol"]][result["id"]] = order
             self.futures_order_history[result["id"]] = order
             return dict(order)
-        return result
+        order = {**kwargs, **result, "size": str(new_size - old_size), "left": "0",
+                 "status": "finished", "finish_as": "filled"}
+        self.futures_order_history[result["id"]] = order
+        return dict(order)
 
     async def cancel_futures_order(self, order_id: str):
         self.calls.append(("cancel_futures_order", {"order_id": order_id}))
@@ -207,7 +212,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         leverage_calls = [data for name, data in self.gate.calls if name == "set_leverage"]
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
         self.assertEqual(
-            [{"symbol": "BTCUSDT", "leverage": 10, "margin_mode": "cross"}],
+            [{"symbol": "BTCUSDT", "leverage": 12, "margin_mode": "cross"}],
             leverage_calls,
         )
         self.assertEqual(20, len(orders))
@@ -217,7 +222,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
             [Decimal("77800.0"), Decimal("78033.3"), Decimal("78266.7"), Decimal("78500.0")],
             [order["price"] for order in orders[:4]],
         )
-        self.assertEqual([-30, -30, -30, -30], [order["size"] for order in orders[:4]])
+        self.assertEqual([-37, -36, -36, -36], [order["size"] for order in orders[:4]])
         self.assertEqual(20, len(self.state.open_orders(kinds=("ENTRY",))))
 
         stored = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -248,8 +253,8 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(20, len(orders))
         self.assertEqual([Decimal("79400"), Decimal("80000"), Decimal("80600"), Decimal("81200")],
                          [order["price"] for order in orders[:4]])
-        # Each first-leg order uses $1,000 × 96% × 5% × 10x = $480 notional.
-        self.assertEqual([60, 60, 59, 59], [order["size"] for order in orders[:4]])
+        # Each first-leg order uses $1,000 × 96% × 5% × 12x = $576 notional.
+        self.assertEqual([72, 72, 71, 70], [order["size"] for order in orders[:4]])
         self.assertEqual(
             [Decimal("78000"), Decimal("78266.7"), Decimal("78533.3"), Decimal("78800")],
             [order["price"] for order in orders[4:8]],
@@ -283,7 +288,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         for index, weight in enumerate(expected_weights):
             leg_orders = orders[index * 4:(index + 1) * 4]
             expected_sizes = [
-                int(Decimal("960") * Decimal(weight) / 100 * 10 / 4
+                int(Decimal("960") * Decimal(weight) / 100 * 12 / 4
                     / (price * Decimal("0.0001")))
                 for price in prices
             ]
@@ -390,7 +395,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(expected_prices, [order["price"] for order in orders[:4]])
                     multiplier = Decimal("0.0001") if symbol == "BTCUSDT" else Decimal("0.01")
                     for order in orders[:4]:
-                        expected = int(Decimal("480") / (order["price"] * multiplier))
+                        expected = int(Decimal("576") / (order["price"] * multiplier))
                         self.assertEqual(expected if side is Side.LONG else -expected, order["size"])
                     state.close()
 
@@ -419,7 +424,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(4, len(first_step_orders))
         self.assertEqual([Decimal("79000"), Decimal("79666.7"), Decimal("80333.3"), Decimal("81000")],
                          [order["price"] for order in first_step_orders])
-        self.assertEqual([60, 60, 59, 59], [order["size"] for order in first_step_orders])
+        self.assertEqual([72, 72, 71, 71], [order["size"] for order in first_step_orders])
 
     async def test_every_leg_follows_other_grid_count(self):
         executor = ActionExecutor(self.gate, self.state, replace(self.executor.config, grid_points=3))
@@ -431,7 +436,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([Decimal("79000"), Decimal("80000"), Decimal("81000")],
                              [order["price"] for order in leg_orders])
             for order, share in zip(leg_orders, (Decimal("0.375"), Decimal("0.375"), Decimal("0.25"))):
-                expected = int(Decimal("960") * weight / 100 * 10 * share
+                expected = int(Decimal("960") * weight / 100 * 12 * share
                                / (order["price"] * Decimal("0.0001")))
                 self.assertEqual(expected, order["size"])
 
@@ -445,7 +450,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
         self.assertEqual(5, len(orders))
         self.assertEqual([Decimal("80000")] * 5, [order["price"] for order in orders])
-        self.assertEqual([240, 300, 240, 240, 180], [order["size"] for order in orders])
+        self.assertEqual([288, 360, 288, 288, 216], [order["size"] for order in orders])
 
     async def test_twenty_point_grid_reserves_first_share_for_every_leg_and_side(self):
         original = self.five_leg_actions()[0]
@@ -469,7 +474,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                     for index, order in enumerate(leg_orders):
                         first = index == (19 if side is Side.LONG else 0)
                         share = first_pct / 100 if first else (100 - first_pct) / 100 / 19
-                        expected = int(Decimal("960") * weight / 100 * 10 * share
+                        expected = int(Decimal("960") * weight / 100 * 12 * share
                                        / (order["price"] * Decimal("0.0001")))
                         self.assertEqual(expected if side is Side.LONG else -expected, order["size"])
                 self.assertTrue(any("entry grid" in line for line in logs.output))
@@ -495,7 +500,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                         leg_orders = orders[leg_index * count:(leg_index + 1) * count]
                         self.assertEqual(prices, [order["price"] for order in leg_orders])
                         for order in leg_orders:
-                            expected = int(Decimal("960") * weight / 100 * 10 / count
+                            expected = int(Decimal("960") * weight / 100 * 12 / count
                                            / (order["price"] * Decimal("0.0001")))
                             self.assertEqual(expected if side is Side.LONG else -expected, order["size"])
                     state.close()
@@ -515,9 +520,9 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(20, len([call for call in self.gate.calls if call[0] == "cancel_futures_order"]))
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
         self.assertEqual(20, len(orders))
-        # LONG upper price receives 40% of the first leg's $1,920 notional.
+        # LONG upper price receives 40% of the first leg's $2,304 notional.
         self.assertEqual(Decimal("81000"), orders[3]["price"])
-        self.assertEqual(94, orders[3]["size"])
+        self.assertEqual(113, orders[3]["size"])
 
     async def test_real_eth_message_creates_orders_and_state_after_btc_entry(self):
         await self.executor.execute_many(parse_record(MESSAGES[481]))
@@ -612,7 +617,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("CLOSED", self.state.get_signal(814)["status"])
         self.assertEqual("executed", result[0].status)
 
-    async def test_market_stop_closes_long_and_short_btc_after_cancelling_bot_orders(self):
+    async def test_market_stop_closes_long_and_short_btc_before_cancelling_bot_orders(self):
         for side, size in ((Side.LONG, "10"), (Side.SHORT, "-10")):
             with self.subTest(side=side):
                 gate = FakeGate()
@@ -642,8 +647,8 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(20, sum(name == "cancel_futures_order" for name, _ in mutations))
                 self.assertEqual(2, sum(name == "cancel_price_order" for name, _ in mutations))
                 self.assertEqual(1, sum(name == "create_futures_order" for name, _ in mutations))
-                self.assertEqual("create_futures_order", mutations[-1][0])
-                order = mutations[-1][1]
+                self.assertEqual("create_futures_order", mutations[0][0])
+                order = mutations[0][1]
                 self.assertEqual("BTCUSDT", order["symbol"])
                 self.assertEqual(0, order["size"])
                 self.assertEqual(Decimal("0"), order["price"])
