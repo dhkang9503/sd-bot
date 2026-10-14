@@ -524,15 +524,14 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Decimal("81000"), orders[3]["price"])
         self.assertEqual(113, orders[3]["size"])
 
-    async def test_real_eth_message_creates_orders_and_state_after_btc_entry(self):
+    async def test_real_eth_message_is_skipped_and_preserves_btc_entry(self):
         await self.executor.execute_many(parse_record(MESSAGES[481]))
         btc_orders = self.state.open_orders(signal_id=481, kinds=("ENTRY",))
         self.gate.calls.clear()
         result = await self.executor.execute_many(parse_record(MESSAGES[483]))
-        self.assertEqual("executed", result[0].status)
+        self.assertEqual([], result)
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
-        self.assertEqual(20, len(orders))
-        self.assertTrue(all(order["symbol"] == "ETHUSDT" for order in orders))
+        self.assertEqual([], orders)
         self.assertEqual([], [call for call in self.gate.calls if call[0].startswith("cancel_")])
         self.assertEqual(
             [(order["gate_order_id"], order["price"], order["size"]) for order in btc_orders],
@@ -540,7 +539,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
              for order in self.state.open_orders(signal_id=481, kinds=("ENTRY",))],
         )
         self.assertEqual("BTCUSDT", self.state.active_signal_for_symbol("BTCUSDT")["symbol"])
-        self.assertEqual("ETHUSDT", self.state.active_signal_for_symbol("ETHUSDT")["symbol"])
+        self.assertIsNone(self.state.active_signal_for_symbol("ETHUSDT"))
 
     async def test_reconciliation_closes_finished_signal_before_new_entry(self):
         await self.executor.execute_many(parse_record(MESSAGES[41]))

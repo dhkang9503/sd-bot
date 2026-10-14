@@ -52,13 +52,16 @@ def actions_for(message_id: int):
 
 
 class EntryMessageTests(unittest.TestCase):
-    def test_real_btc_and_eth_entries_are_parsed(self):
+    def test_real_btc_entries_are_parsed_and_eth_entries_are_skipped(self):
         self.assertEqual(96, len(BTC_ENTRY_IDS))
         self.assertEqual(57, len(ETH_ENTRY_IDS))
 
         for message_id in BTC_ENTRY_IDS:
             with self.subTest(message_id=message_id):
                 actions = actions_for(message_id)
+                if "이더" in MESSAGES[message_id]["text"]:
+                    self.assertEqual((), actions)
+                    continue
                 self.assertEqual(1, len(actions))
                 action = actions[0]
                 self.assertEqual(ActionType.UPSERT_ENTRY_PLAN, action.type)
@@ -68,19 +71,10 @@ class EntryMessageTests(unittest.TestCase):
 
         for message_id in ETH_ENTRY_IDS:
             with self.subTest(message_id=message_id):
-                actions = actions_for(message_id)
-                self.assertEqual(1, len(actions))
-                self.assertEqual(ActionType.UPSERT_ENTRY_PLAN, actions[0].type)
-                self.assertEqual(("ETHUSDT",), actions[0].symbols)
-                self.assertEqual(10, actions[0].leverage)
-                self.assertGreater(len(actions[0].entries), 0)
+                self.assertEqual((), actions_for(message_id))
 
-    def test_real_eth_short_entry_is_parsed(self):
-        action = actions_for(16)[0]
-        self.assertEqual(("ETHUSDT",), action.symbols)
-        self.assertEqual(Side.SHORT, action.side)
-        self.assertEqual(Decimal("2323"), action.entries[0].low)
-        self.assertEqual(Decimal("2345"), action.entries[0].high)
+    def test_real_eth_short_entry_is_skipped(self):
+        self.assertEqual((), actions_for(16))
 
     def test_real_btc_k_prices_and_take_profit(self):
         action = actions_for(41)[0]
@@ -94,9 +88,7 @@ class EntryMessageTests(unittest.TestCase):
         btc = actions_for(481)[0]
         self.assertEqual(Decimal("67300"), btc.take_profit)
         self.assertEqual(Decimal("65000"), btc.stop_loss)
-        eth = actions_for(483)[0]
-        self.assertEqual(Decimal("1821"), eth.take_profit)
-        self.assertEqual(Decimal("1750"), eth.stop_loss)
+        self.assertEqual((), actions_for(483))
 
 
 class CloseMessageTests(unittest.TestCase):
@@ -185,6 +177,9 @@ class CloseMessageTests(unittest.TestCase):
         }
         for message_id, (symbols, fraction, signal_id) in cases.items():
             with self.subTest(message_id=message_id):
+                if "이더" in MESSAGES[message_id]["text"]:
+                    self.assertEqual((), actions_for(message_id))
+                    continue
                 action = actions_for(message_id)[0]
                 self.assertEqual(ActionType.CLOSE_MARKET, action.type)
                 self.assertEqual(symbols, action.symbols)
@@ -200,6 +195,9 @@ class CloseMessageTests(unittest.TestCase):
         }
         for message_id, (symbols, fraction) in cases.items():
             with self.subTest(message_id=message_id):
+                if "이더" in MESSAGES[message_id]["text"]:
+                    self.assertEqual((), actions_for(message_id))
+                    continue
                 action = actions_for(message_id)[0]
                 self.assertEqual(ActionType.CLOSE_MARKET, action.type)
                 self.assertEqual(symbols, action.symbols)
@@ -221,6 +219,9 @@ class CloseMessageTests(unittest.TestCase):
         for message_id, (symbols, fraction) in cases.items():
             with self.subTest(message_id=message_id):
                 actions = actions_for(message_id)
+                if "이더" in MESSAGES[message_id]["text"]:
+                    self.assertEqual((), actions)
+                    continue
                 self.assertEqual(
                     [ActionType.CLOSE_MARKET, ActionType.SET_STOP],
                     [action.type for action in actions],
@@ -241,6 +242,9 @@ class StopAndTakeProfitTests(unittest.TestCase):
         for message_id, expected in cases.items():
             with self.subTest(message_id=message_id):
                 actions = actions_for(message_id)
+                if "이더" in MESSAGES[message_id]["text"]:
+                    self.assertEqual((), actions)
+                    continue
                 self.assertEqual(ActionType.SET_STOP, actions[0].type)
                 actual = [
                     (action.symbols[0] if action.symbols else None, action.price)
@@ -248,10 +252,7 @@ class StopAndTakeProfitTests(unittest.TestCase):
                 ]
                 self.assertEqual(expected, actual)
 
-        self.assertEqual(
-            [("BTCUSDT", Decimal("76000")), ("ETHUSDT", Decimal("2263"))],
-            [(action.symbols[0], action.price) for action in actions_for(185)],
-        )
+        self.assertEqual((), actions_for(185))
 
     def test_real_breakeven_only_message(self):
         action = actions_for(294)[0]
@@ -268,15 +269,15 @@ class StopAndTakeProfitTests(unittest.TestCase):
         }
         for message_id, (symbols, price) in cases.items():
             with self.subTest(message_id=message_id):
+                if "이더" in MESSAGES[message_id]["text"]:
+                    self.assertEqual((), actions_for(message_id))
+                    continue
                 action = actions_for(message_id)[0]
                 self.assertEqual(ActionType.SET_TAKE_PROFIT, action.type)
                 self.assertEqual(symbols, action.symbols)
                 self.assertEqual(price, action.price)
 
-        self.assertEqual(
-            [("BTCUSDT", Decimal("77700")), ("ETHUSDT", Decimal("2368"))],
-            [(action.symbols[0], action.price) for action in actions_for(67)],
-        )
+        self.assertEqual((), actions_for(67))
 
 
 class CancelAndControlMessageTests(unittest.TestCase):
@@ -289,6 +290,9 @@ class CancelAndControlMessageTests(unittest.TestCase):
         }
         for message_id, (symbols, signal_id, side) in cases.items():
             with self.subTest(message_id=message_id):
+                if "이더" in MESSAGES[message_id]["text"]:
+                    self.assertEqual((), actions_for(message_id))
+                    continue
                 action = actions_for(message_id)[0]
                 self.assertEqual(ActionType.CANCEL_ENTRY_PLAN, action.type)
                 self.assertEqual(symbols, action.symbols)
@@ -302,6 +306,9 @@ class CancelAndControlMessageTests(unittest.TestCase):
         ):
             with self.subTest(message_id=message_id):
                 actions = actions_for(message_id)
+                if "이더" in MESSAGES[message_id]["text"]:
+                    self.assertEqual((), actions)
+                    continue
                 self.assertEqual(1, len(actions))
                 self.assertEqual(ActionType.NOOP, actions[0].type)
 
@@ -309,6 +316,9 @@ class CancelAndControlMessageTests(unittest.TestCase):
         for message_id in (964, 1159):
             with self.subTest(message_id=message_id):
                 actions = actions_for(message_id)
+                if "이더" in MESSAGES[message_id]["text"]:
+                    self.assertEqual((), actions)
+                    continue
                 self.assertEqual(1, len(actions))
                 self.assertEqual(ActionType.REVIEW_REQUIRED, actions[0].type)
 
@@ -317,21 +327,13 @@ class CancelAndControlMessageTests(unittest.TestCase):
             with self.subTest(message_id=message_id):
                 self.assertEqual((), actions_for(message_id))
 
-    def test_eth_and_mixed_asset_commands_are_parsed(self):
-        for text in ("이더 시장가익절", "이더 시장가 손절 ㄱㄱㄱ"):
+    def test_eth_and_mixed_asset_commands_are_skipped(self):
+        for text in ("이더 시장가익절", "이더 시장가 손절 ㄱㄱㄱ", "비트 이더 반익반본"):
             with self.subTest(text=text):
-                action = parse_message(text, message_id=3000)[0]
-                self.assertEqual(ActionType.CLOSE_MARKET, action.type)
-                self.assertEqual(("ETHUSDT",), action.symbols)
-                self.assertEqual(Decimal("1"), action.fraction)
-        actions = parse_message("비트 이더 반익반본", message_id=3001)
-        self.assertEqual([ActionType.CLOSE_MARKET, ActionType.SET_STOP],
-                         [action.type for action in actions])
-        self.assertEqual(("BTCUSDT", "ETHUSDT"), actions[0].symbols)
-        self.assertEqual(Decimal("0.5"), actions[0].fraction)
+                self.assertEqual((), parse_message(text, message_id=3000))
 
     def test_excluded_keyword_bypasses_trading_parser_for_all_message_types(self):
-        for word in ("조쿠", "좆쿠"):
+        for word in ("이더", "조쿠", "좆쿠"):
             for text in (
                 f"{word} 비트 시장가익절",
                 f"{word}\nETH USDT -롱 10배\n1차 2695~2725 10%\n익절가 대기",

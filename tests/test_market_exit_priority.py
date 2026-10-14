@@ -78,7 +78,9 @@ class MarketExitPriorityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_both_positions_close_before_any_symbol_grid_is_cancelled(self):
         await self.executor.execute_many((self.entry,))
-        eth = parse_message("이더리움 롱 10배\n1차매수 1900~2000 비중30%", message_id=1001)[0]
+        eth = replace(self.entry, symbols=("ETHUSDT",), signal_id=1001, source_message_id=1001,
+                      entries=(replace(self.entry.entries[0], low=Decimal("1900"),
+                                       high=Decimal("2000"), weight_pct=Decimal("30")),))
         await self.executor.execute_many((eth,))
         self.gate.positions["BTCUSDT"]["size"] = "10"
         self.gate.positions["ETHUSDT"]["size"] = "20"

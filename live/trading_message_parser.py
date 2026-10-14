@@ -95,7 +95,7 @@ PRICE_TOKEN_RE = re.compile(r"(?<![\w.])(?P<number>\d[\d,.]*)(?P<unit>[Kk$])?")
 
 def ignored_message_keyword(text: str) -> str | None:
     """Match excluded keywords in raw text, before any trading interpretation."""
-    return next((word for word in ("조쿠", "좆쿠") if word in text), None)
+    return next((word for word in ("이더", "조쿠", "좆쿠") if word in text), None)
 
 
 def normalize_text(text: str) -> str:

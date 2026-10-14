@@ -24,9 +24,11 @@ class ExitCleanupTests(unittest.IsolatedAsyncioTestCase):
             "비트코인 롱 10배\n1차매수 80000~81000 비중10%\n2차매수 78000~79000 비중20%",
             message_id=1000,
         )[0]
-        self.eth = parse_message(
-            "이더리움 롱 10배\n1차매수 1900~2000 비중30%", message_id=1001,
-        )[0]
+        # Existing ETH plans still need exit cleanup; the raw-message filter
+        # prevents new ETH messages, not management of already stored plans.
+        self.eth = replace(self.btc, symbols=("ETHUSDT",), signal_id=1001, source_message_id=1001,
+                           entries=(replace(self.btc.entries[0], low=Decimal("1900"),
+                                            high=Decimal("2000"), weight_pct=Decimal("30")),))
 
     async def asyncTearDown(self):
         self.temp.cleanup()
