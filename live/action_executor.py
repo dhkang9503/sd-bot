@@ -35,10 +35,6 @@ FIVE_LEG_EXECUTION_WEIGHTS = {
 }
 
 
-def _execution_leverage(leverage: int | None) -> int | None:
-    return 12 if leverage == 10 else leverage
-
-
 def _is_five_equal_entry_plan(action: Action) -> bool:
     return (
         len(action.entries) == 5
@@ -324,14 +320,6 @@ class ActionExecutor:
         source_action = action
         previous = self.state.get_signal(action.signal_id)
         action = _execution_entry_plan(action)
-        leverage = _execution_leverage(action.leverage)
-        # Plans already placed at 10x keep their leverage on price/weight edits.
-        # New plans and deliberate restoration after termination use 12x.
-        if (source_action.leverage == 10 and previous and previous["leverage"] == 10
-                and previous["status"] in {"ACTIVE", "PARTIAL"}
-                and previous.get("account_total_at_entry") is not None):
-            leverage = 10
-        action = replace(action, leverage=leverage)
         if not 1 <= action.leverage <= self.config.max_leverage:
             raise ExecutionRejected(
                 f"leverage {action.leverage} exceeds configured limit "

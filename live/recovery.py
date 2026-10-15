@@ -8,7 +8,7 @@ import logging
 from dataclasses import replace
 from pathlib import Path
 
-from .action_executor import ActionExecutor, _execution_leverage
+from .action_executor import ActionExecutor
 from .state_store import action_json
 from .trading_message_parser import (
     ActionType, ignored_message_keyword, normalize_text, parse_message,
@@ -61,9 +61,7 @@ async def recover_startup_message(path: Path, executor: ActionExecutor) -> None:
                 "[" + ",".join(action_json(action) for action in actions) + "]",
             )
             return
-        effective = replace(actions[0], leverage=_execution_leverage(actions[0].leverage))
-        previous = (executor.state.matching_entry_signal(effective)
-                    or executor.state.matching_entry_signal(actions[0]))
+        previous = executor.state.matching_entry_signal(actions[0])
         if previous:
             message_id = previous["signal_id"]
             actions = (replace(actions[0], signal_id=message_id, source_message_id=message_id),)

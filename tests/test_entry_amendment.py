@@ -90,7 +90,7 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
         edit = self.modified(2, weights={2: "20"})
         await self.executor.execute_many((edit,))
         for order in self.calls("create_futures_order"):
-            expected = int(Decimal("960") * Decimal("0.20") * 12 / 4
+            expected = int(Decimal("960") * Decimal("0.20") * 10 / 4
                            / (order["price"] * Decimal("0.0001")))
             self.assertEqual(expected, order["size"])
         self.assertEqual("95", self.state.get_signal(2000)["allocation_pct"])
