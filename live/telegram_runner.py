@@ -73,21 +73,35 @@ class TelegramTradingRunner:
     async def _on_message(self, event: Any) -> None:
         message = event.message
         text = message.raw_text or ""
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        edit_hide = bool(getattr(message, "edit_hide", False))
+        # Log before either early return so INFO logs distinguish receipt from
+        # filtering. Keep the full body below, once per accepted message body.
+        LOGGER.info(
+            "message received chat_id=%s message=%s event_type=%s edit_hide=%s "
+            "edit_date=%s reply_to=%s text_hash=%s",
+            event.chat_id,
+            message.id,
+            type(event).__qualname__,
+            edit_hide,
+            message.edit_date.isoformat() if message.edit_date else None,
+            message.reply_to_msg_id,
+            digest,
+        )
 
         # Telegram may emit UpdateEditChannelMessage for reaction/view metadata
         # changes. Telethon exposes those as MessageEdited with edit_hide=True,
         # even though the Telegram UI does not mark the post as edited.
-        if message.edit_date is not None and getattr(message, "edit_hide", False):
-            LOGGER.debug(
-                "hidden Telegram edit ignored message=%s edit_date=%s",
+        if message.edit_date is not None and edit_hide:
+            LOGGER.info(
+                "message=%s skipped reason=HIDDEN_EDIT chat_id=%s",
                 message.id,
-                message.edit_date.isoformat(),
+                event.chat_id,
             )
             return
 
         revision_time: datetime | None = message.edit_date or message.date
         revision = revision_time.isoformat() if revision_time else "unknown"
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
         # A visible edit is only actionable when parser input changed. Excluding
         # edit_date prevents reactions, views, or duplicate Telegram delivery
         # from executing an identical message again.
@@ -96,7 +110,11 @@ class TelegramTradingRunner:
         if not self.state.claim_event(
             event_key, int(event.chat_id), int(message.id), revision
         ):
-            LOGGER.debug("duplicate Telegram event ignored message=%s", message.id)
+            LOGGER.info(
+                "message=%s skipped reason=DUPLICATE_EVENT chat_id=%s",
+                message.id,
+                event.chat_id,
+            )
             return
 
         try:

@@ -77,6 +77,20 @@ class TelegramRunnerDeduplicationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_hidden_reaction_update_is_ignored(self) -> None:
         text = "205승 2패 115연승"
+        # A first-seen hidden update must leave a receipt and a skip reason,
+        # even though it never creates an event record or reaches the executor.
+        with self.assertLogs("live.telegram_runner", level="INFO") as first_logs:
+            await self.runner._on_message(
+                self.event(text, edit_date=self.created, edit_hide=True)
+            )
+        self.assertIn("message received chat_id=-1003858255303 message=1243", first_logs.output[0])
+        self.assertIn("event_type=SimpleNamespace", first_logs.output[0])
+        self.assertIn("edit_hide=True", first_logs.output[0])
+        self.assertIn("edit_date=" + self.created.isoformat(), first_logs.output[0])
+        self.assertIn("reply_to=None text_hash=", first_logs.output[0])
+        self.assertIn("reason=HIDDEN_EDIT", first_logs.output[1])
+        self.assertEqual({}, self.state._data["events"])
+        self.runner.executor.execute_many.assert_not_awaited()
         await self.runner._on_message(self.event(text))
         await self.runner._on_message(
             self.event(
@@ -91,11 +105,17 @@ class TelegramRunnerDeduplicationTests(unittest.IsolatedAsyncioTestCase):
     async def test_same_text_with_different_edit_date_is_processed_once(self) -> None:
         text = "205승 2패 115연승"
         await self.runner._on_message(self.event(text))
-        await self.runner._on_message(
-            self.event(text, edit_date=self.created + timedelta(seconds=5))
-        )
+        with self.assertLogs("live.telegram_runner", level="INFO") as logs:
+            await self.runner._on_message(
+                self.event(text, edit_date=self.created + timedelta(seconds=5))
+            )
 
         self.runner.executor.execute_many.assert_awaited_once()
+        self.assertIn("message received", logs.output[0])
+        self.assertIn("edit_hide=False", logs.output[0])
+        self.assertIn("reason=DUPLICATE_EVENT", logs.output[1])
+        self.assertEqual(1, len(self.state._data["events"]))
+        self.assertFalse(any("raw_text=" in line for line in logs.output))
 
     async def test_changed_text_is_processed_as_a_real_edit(self) -> None:
         await self.runner._on_message(self.event("익절가 대기"))
