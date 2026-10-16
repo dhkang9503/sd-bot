@@ -101,16 +101,83 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], self.calls("create_futures_order"))
         self.assertEqual([], self.calls("cancel_futures_order"))
 
-    async def test_overallocation_and_insufficient_funds_do_not_cancel_existing_orders(self):
+    async def test_overallocation_does_not_cancel_existing_orders(self):
         await self.start()
         self.fill_first()
         with self.assertRaisesRegex(ExecutionRejected, "shared capital"):
             await self.executor.execute_many((self.modified(2, weights={2: "30"}),))
-        self.gate.account["available"] = "0"
-        with self.assertRaisesRegex(ExecutionRejected, "insufficient available"):
-            await self.executor.execute_many((self.modified(2),))
         self.assertEqual([], self.calls("cancel_futures_order"))
         self.assertEqual({}, self.state.entry_amendments())
+
+    async def test_four_to_five_recovery_scales_after_all_cancellations(self):
+        from types import SimpleNamespace
+        from live.recovery import recover_startup_message
+        self.config = replace(self.config, grid_points=20,
+                              first_order_weight_pct=Decimal("5"), margin_reserve_pct=Decimal("3"))
+        self.executor = ActionExecutor(self.gate, self.state, self.config)
+        text = "비트코인 롱 10배\n" + "\n".join(
+            f"{i}차매수 {low}~{high} 비중20%" for i, low, high in
+            ((1,80700,81800),(2,79200,80600),(3,77200,78800),(4,75200,76800)))
+        self.gate.account = {"total": "3486.579448951934", "available": "3486.579448951934"}
+        await self.executor.execute_many(parse_message(text, message_id=1480))
+        orders = self.state.open_orders(signal_id=1480, kinds=("ENTRY",))
+        first_ids = [o["gate_order_id"] for o in orders if o["step"] == 1]
+        self.gate.fill_order(first_ids[0])
+        self.gate.account["available"] = "760"
+        # Simulate Gate actually releasing/reserving margin on DELETE/POST.
+        cancel, create = self.gate.cancel_futures_order, self.gate.create_futures_order
+        timeline = []
+        async def release(order_id):
+            row = await self.gate.get_futures_order(order_id)
+            result = await cancel(order_id)
+            self.gate.account["available"] = str(Decimal(self.gate.account["available"])
+                + Decimal(abs(int(row["left"]))) * Decimal(row["price"]) * Decimal("0.0001") / 10)
+            timeline.append("cancel")
+            return result
+        async def reserve(**kw):
+            result = await create(**kw)
+            self.gate.account["available"] = str(Decimal(self.gate.account["available"])
+                - abs(kw["size"]) * kw["price"] * Decimal("0.0001") / 10)
+            timeline.append("create")
+            return result
+        self.gate.cancel_futures_order, self.gate.create_futures_order = release, reserve
+        updated = text + "\n5차매수 73200~75100 비중20%"
+        recovery = Path(self.temp.name) / "recover_msg.txt"
+        recovery.write_text(updated)
+        self.gate.calls.clear()
+        restarted = ActionExecutor(self.gate, StateStore(self.path), self.config)
+        await recover_startup_message(recovery, restarted,
+            load_recent_messages=AsyncMock(return_value=[SimpleNamespace(id=1480, raw_text=updated)]))
+        self.assertFalse(recovery.exists())
+        self.assertEqual(["cancel"] * 20, timeline[:20])
+        self.assertEqual(40, timeline.count("create"))
+        self.assertEqual(set(first_ids), {o["gate_order_id"] for o in restarted.state.entry_orders(1480) if o["step"] == 1})
+        weights = {leg["step"]: Decimal(leg["weight_pct"]) for leg in restarted.state.get_signal(1480)["entries"]}
+        self.assertLess(weights[2], 25)
+        self.assertLess(weights[5], 15)
+        self.assertGreaterEqual(Decimal(self.gate.account["available"]), Decimal("104.59738346855802"))
+        self.assertEqual({}, restarted.state.entry_amendments())
+        # Repeated recovery must not resize or duplicate the accepted plan.
+        timeline.clear()
+        recovery.write_text(updated)
+        await recover_startup_message(recovery, restarted)
+        self.assertFalse(recovery.exists())
+        self.assertEqual([], timeline)
+
+    async def test_zero_budget_retains_cancelled_amendment_and_resumes(self):
+        await self.start()
+        self.fill_first()
+        self.gate.account["available"] = "0"
+        with self.assertRaisesRegex(ExecutionRejected, "journal retained"):
+            await self.executor.execute_many((self.modified(2),))
+        self.assertEqual(4, len(self.calls("cancel_futures_order")))
+        self.assertTrue(self.state.entry_amendments())
+        self.assertEqual([], self.calls("create_futures_order"))
+        self.gate.account["available"] = "1000"
+        restarted = ActionExecutor(self.gate, StateStore(self.path), self.config)
+        await restarted.resume_entry_amendments()
+        self.assertEqual(4, len(self.calls("create_futures_order")))
+        self.assertEqual({}, restarted.state.entry_amendments())
 
     async def test_reallocation_at_100_percent_reduces_before_increasing(self):
         await self.start()

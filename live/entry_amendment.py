@@ -100,21 +100,14 @@ class EntryAmender:
         return sum((Decimal(abs(item["size"])) * Decimal(item["price"])
                     * spec.quanto_multiplier / leverage for item in requests), Decimal("0"))
 
-    async def check_funds(self, required: Decimal, refundable: Decimal = Decimal("0")) -> None:
-        account = await self.gateway.get_account()
-        total = Decimal(str(account["total"]))
-        available = Decimal(str(account["available"]))
-        if not total.is_finite() or not available.is_finite() or total <= 0 or available < 0:
-            self.reject("invalid account balance during entry amendment")
-        reserve = total * self.config.margin_reserve_pct / 100
-        if required > max(Decimal("0"), available + refundable - reserve):
-            self.reject(f"insufficient available balance for entry amendment: required={required}")
-
     async def amend(self, action: Action, revision_hash: str) -> str:
         assert action.signal_id is not None
         signal_id = action.signal_id
-        if str(signal_id) in self.state.entry_amendments():
-            await self.resume(signal_id)
+        pending = self.state.entry_amendments().get(str(signal_id))
+        if pending is not None:
+            detail = await self.resume(signal_id)
+            if pending["revision_hash"] == revision_hash:
+                return detail
         if self.state.entry_amendments():
             self.reject("another entry amendment is pending")
         previous = self.state.get_signal(signal_id)
@@ -198,18 +191,14 @@ class EntryAmender:
             leg = next((leg for leg in action.entries if leg.step == step["step"]), None)
             requests = self.requests(replace(action, entries=(leg,) if leg else ()), Decimal(capital), spec)
             step["outputs"] = self.identify(requests, transaction, step["step"], "replace")
-        required = self.margin([output for step in steps for output in step["outputs"]], spec, action.leverage)
-        refundable = sum((Decimal(order.get("remaining_quantity", 0)) * Decimal(order.get("price", "0"))
-                          * spec.quanto_multiplier / action.leverage
-                          for order in orders if order.get("exchange_status") == "open"
-                          and order.get("step") in {step["step"] for step in steps}), Decimal("0"))
-        await self.check_funds(required, refundable)
         # Reductions finish first, so reallocating 100% never temporarily
         # reserves more than 100%. A racing fill can freeze a reduction.
         steps.sort(key=lambda item: (Decimal((item["target"] or {}).get("weight_pct", "0"))
                                     - Decimal((item["original"] or {}).get("weight_pct", "0")), item["step"]))
         journal = {"signal_id": signal_id, "symbol": previous["symbol"], "leverage": action.leverage,
-                   "side": action.side.value, "capital": str(capital), "transaction": transaction,
+                   "side": action.side.value, "capital": str(capital),
+                   "reserve": str(max(Decimal("0"), Decimal(previous["account_total_at_entry"]) - Decimal(capital))),
+                   "transaction": transaction,
                    "revision_hash": revision_hash, "entries": {str(key): value for key, value in old.items()}, "policies": policies,
                    "policy": policy, "steps": steps, "had_fills": bool(known_fills),
                    "take_profit": str(action.take_profit) if action.take_profit else None,
@@ -374,8 +363,20 @@ class EntryAmender:
                                    signal_id, step["step"])
                 step["phase"] = "placing"
                 self.state.save_entry_amendment(signal_id, journal)
-            outstanding = [output for output in step["outputs"] if output["phase"] == "planned"]
-            await self.check_funds(self.margin(outstanding, spec, journal["leverage"]))
+            if step["mode"] == "replace":
+                if step["target"] is None:
+                    journal["entries"].pop(str(step["step"]), None)
+                else:
+                    journal["entries"][str(step["step"])] = step["target"]
+            self.state.save_entry_amendment(signal_id, journal)
+
+        await self.fit_pending_orders(journal, spec)
+        for step in journal["steps"]:
+            if step["phase"] == "done":
+                continue
+            await self.ensure_active(journal)
+            # fit_pending_orders checked the entire remaining batch against the
+            # actual post-cancellation balance, using the original reserve.
             for output in step["outputs"]:
                 await self.submit(journal, output)
             if step["mode"] == "replace":
@@ -388,6 +389,60 @@ class EntryAmender:
             self.state.save_entry_amendment(signal_id, journal)
 
         return self.complete(journal)
+
+    async def fit_pending_orders(self, journal: dict[str, Any], spec: Any) -> None:
+        account = await self.gateway.get_account()
+        total = Decimal(str(account["total"]))
+        available = Decimal(str(account["available"]))
+        if not total.is_finite() or not available.is_finite() or total <= 0 or available < 0:
+            self.reject("invalid account balance during entry amendment")
+        if "reserve" not in journal:
+            signal = self.state.get_signal(journal["signal_id"])
+            initial_total = Decimal(str(signal.get("account_total_at_entry") or total))
+            journal["reserve"] = str(max(Decimal("0"), initial_total - Decimal(journal["capital"])))
+            self.state.save_entry_amendment(journal["signal_id"], journal)
+        reserve = Decimal(journal["reserve"])
+        budget = max(Decimal("0"), available - reserve)
+        pending = [out for step in journal["steps"] if step["phase"] != "done"
+                   for out in step["outputs"] if out["phase"] == "planned"]
+        required = self.margin(pending, spec, journal["leverage"])
+        LOGGER.info("entry amendment funds signal=%s available=%s reserve=%s required=%s "
+                    "budget=%s shortfall=%s", journal["signal_id"], available, reserve,
+                    required, budget, max(Decimal("0"), required - budget))
+        if required <= budget:
+            return
+        # Race restorations preserve original quantities; scale only replacement
+        # orders. Acknowledged/submitting orders are never resized or resubmitted.
+        fixed = [out for step in journal["steps"] if step["mode"] == "restore"
+                 for out in step["outputs"] if out["phase"] == "planned"]
+        fixed_margin = self.margin(fixed, spec, journal["leverage"])
+        scalable = required - fixed_margin
+        if budget <= fixed_margin or scalable <= 0:
+            self.reject("insufficient available balance for entry amendment; journal retained")
+        factor = min(Decimal("1"), (budget - fixed_margin) / scalable)
+        changes = []
+        for step in journal["steps"]:
+            if step["phase"] == "done" or step["mode"] != "replace":
+                continue
+            planned = [out for out in step["outputs"] if out["phase"] == "planned"]
+            sizes = [int(Decimal(abs(out["size"])) * factor) for out in planned]
+            if any(size < max(1, int(spec.min_size)) for size in sizes):
+                self.reject("scaled entry order below minimum contract size; journal retained")
+            changes.append((step, planned, sizes))
+        for step, planned, sizes in changes:
+            before = self.margin(step["outputs"], spec, journal["leverage"])
+            for out, size in zip(planned, sizes):
+                out["size"] = size if out["size"] > 0 else -size
+            after = self.margin(step["outputs"], spec, journal["leverage"])
+            if step["target"] and before:
+                target = dict(step["target"])
+                target["weight_pct"] = str(Decimal(target["weight_pct"]) * after / before)
+                step["target"] = target
+                journal["entries"][str(step["step"])] = target
+        self.state.save_entry_amendment(journal["signal_id"], journal)
+        LOGGER.warning("entry amendment scaled signal=%s factor=%s margin=%s entries=%s",
+                       journal["signal_id"], factor,
+                       self.margin(pending, spec, journal["leverage"]), journal["entries"])
 
     def complete(self, journal: dict[str, Any]) -> str:
         signal_id = journal["signal_id"]

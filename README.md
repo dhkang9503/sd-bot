@@ -450,3 +450,25 @@ deploy/sd-bot.service             EC2 systemd unit
   있으므로 전용 계정이 필수입니다.
 - `NOOP` 또는 `REVIEW_REQUIRED` 메시지는 자동 주문하지 않습니다. 경고 로그를
   확인해 필요한 경우 수동으로 판단해야 합니다.
+
+
+### Recovering an edited entry plan
+
+With an existing position, put the current entry message in `recover_msg.txt`
+and restart. Recovery first tries stored identity matching, then compares the
+latest 30 channel messages. A verified original message ID reuses its existing
+position and order history; it does not replay the initial entry. Filled legs
+remain frozen. Keep the trading state file.
+
+Entry amendments persist their journal before cancelling changed, unfilled
+legs. All affected cancellations finish before replacement orders are placed.
+Sizing capital and the cash reserve remain fixed at their original entry values.
+The actual post-cancellation available balance determines the replacement budget.
+If necessary, pending replacement contract quantities are reduced by the same
+factor across changed legs (with integer rounding); unchanged and filled legs
+are preserved. Applied weights are recorded. Race-fill restorations retain their
+original quantities. Zero budget or quantities below the contract minimum leave
+the journal pending and the recovery file intact, rather than reporting success.
+Startup resumes interrupted amendments; uncertain submissions are looked up by
+client order identity before any retry. Logs include available balance, reserve,
+required margin, budget, shortfall and any applied scaling factor.
