@@ -48,6 +48,170 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
     def write_message(self, text=RECOVERY_TEXT):
         self.path.write_text(text, encoding="utf-8")
 
+    def channel_message(self, message_id=1475, text=None):
+        if text is None:
+            text = RECOVERY_TEXT.strip('"').replace("**", "").replace("\\~", "~")
+        return SimpleNamespace(id=message_id, raw_text=text)
+
+    async def test_channel_match_links_recovery_and_reply_exit_cleans_all_orders(self):
+        load = AsyncMock(return_value=[self.channel_message(1474, "231승 4패"), self.channel_message()])
+        self.write_message()
+        with self.assertLogs("live.recovery", level="INFO") as logs:
+            await recover_startup_message(self.path, self.executor, load_recent_messages=load)
+        load.assert_awaited_once_with(30)
+        self.assertTrue(any("matched channel signal=1475" in line for line in logs.output))
+        self.assertFalse(self.path.exists())
+        self.assertEqual(1475, self.state.active_signals()[0]["signal_id"])
+        orders = self.state.open_orders(signal_id=1475, kinds=("ENTRY",))
+        self.assertEqual(20, len(orders))
+        self.gate.fill_order(orders[0]["gate_order_id"], 3)
+        await self.executor.execute_many(parse_message(
+            "비트 시장가 익절 ㄱㄱ", message_id=1476, reply_to_message_id=1475,
+        ))
+        self.assertEqual("0", self.gate.positions["BTCUSDT"]["size"])
+        self.assertEqual({}, self.gate.open_futures_orders["BTCUSDT"])
+
+    async def test_old_twelve_execution_can_match_original_ten_in_channel(self):
+        original = parse_message(self.channel_message(1466).raw_text, message_id=1466)[0]
+        self.state.upsert_signal(replace(original, leverage=12), "old12", source_leverage=10,
+                                 account_total="1000")
+        self.write_message()
+        load = AsyncMock(return_value=[self.channel_message(1466)])
+        await recover_startup_message(self.path, self.executor, load_recent_messages=load)
+        load.assert_awaited_once_with(30)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(1466, self.state.active_signals()[0]["signal_id"])
+        self.assertEqual(10, self.state.get_signal(1466)["leverage"])
+        self.assertEqual([10], [v["leverage"] for n, v in self.gate.calls if n == "set_leverage"])
+
+    async def test_positive_state_match_does_not_query_channel(self):
+        self.state.upsert_signal(parse_message(self.channel_message().raw_text, message_id=1475)[0], "old")
+        self.write_message()
+        load = AsyncMock(side_effect=AssertionError("unnecessary history lookup"))
+        await recover_startup_message(self.path, self.executor, load_recent_messages=load)
+        load.assert_not_awaited()
+        self.assertFalse(self.path.exists())
+        self.assertEqual(1475, self.state.active_signals()[0]["signal_id"])
+
+    async def test_negative_state_match_still_looks_for_real_channel_id(self):
+        self.state.upsert_signal(parse_message(self.channel_message().raw_text, message_id=-123)[0], "old")
+        self.state.set_signal_status(-123, "CLOSED")
+        self.write_message()
+        load = AsyncMock(return_value=[self.channel_message()])
+        await recover_startup_message(self.path, self.executor, load_recent_messages=load)
+        load.assert_awaited_once_with(30)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(1475, self.state.active_signals()[0]["signal_id"])
+
+    async def test_channel_match_uses_newest_identity_ignoring_weights_and_protection(self):
+        text = self.channel_message().raw_text
+        latest = text.replace("비중20%", "비중10%").replace("익절가 대기", "익절가 90000")
+        load = AsyncMock(return_value=[self.channel_message(1475), self.channel_message(1480, latest)])
+        self.write_message()
+        await recover_startup_message(self.path, self.executor, load_recent_messages=load)
+        self.assertFalse(self.path.exists())
+        saved = self.state.active_signals()[0]
+        self.assertEqual(1480, saved["signal_id"])
+        # Execute the requested recovery file, not the historical message's weights/TP.
+        self.assertEqual(["20", "25", "20", "20", "15"], [leg["weight_pct"] for leg in saved["entries"]])
+        self.assertIsNone(saved["take_profit"])
+
+    async def test_active_negative_recovery_rebinds_without_duplicate_orders_and_survives_restart(self):
+        self.write_message()
+        await recover_startup_message(self.path, self.executor)
+        fallback = self.state.active_signals()[0]["signal_id"]
+        orders = self.state.open_orders(signal_id=fallback, kinds=("ENTRY",))
+        ids = {row["gate_order_id"] for row in orders}
+        self.gate.fill_order(orders[0]["gate_order_id"], 3)
+        self.gate.calls.clear()
+        self.write_message()
+        await recover_startup_message(self.path, self.executor,
+                                      load_recent_messages=AsyncMock(return_value=[self.channel_message()]))
+        self.assertFalse(self.path.exists())
+        self.assertIsNone(self.state.get_signal(fallback))
+        self.assertEqual(1475, self.state.active_signals()[0]["signal_id"])
+        self.assertEqual(ids, {row["gate_order_id"] for row in self.state.entry_orders(1475)})
+        self.assertEqual([], [v for n, v in self.gate.calls if n in {"create_futures_order", "cancel_futures_order", "set_leverage"}])
+        restarted = ActionExecutor(self.gate, StateStore(self.state.path), self.config)
+        await restarted.execute_many(parse_message("시장가 익절 ㄱㄱ", message_id=1476, reply_to_message_id=1475))
+        self.assertEqual("0", self.gate.positions["BTCUSDT"]["size"])
+        self.assertEqual({}, self.gate.open_futures_orders["BTCUSDT"])
+
+    async def test_rebinding_does_not_overwrite_an_active_channel_signal(self):
+        text = self.channel_message().raw_text
+        self.state.upsert_signal(parse_message(text, message_id=-123)[0], "fallback")
+        # A legacy execution with a different leverage is not the state match,
+        # but its active ownership must not be overwritten by a history match.
+        original = parse_message(text, message_id=1475)[0]
+        self.state.upsert_signal(replace(original, leverage=12), "active12")
+        self.write_message()
+        with self.assertLogs("live.recovery", level="ERROR"):
+            await recover_startup_message(self.path, self.executor,
+                                          load_recent_messages=AsyncMock(return_value=[self.channel_message()]))
+        self.assertTrue(self.path.exists())
+        self.assertEqual(12, self.state.get_signal(1475)["leverage"])
+        self.assertIsNotNone(self.state.get_signal(-123))
+        self.assertEqual([], self.gate.calls)
+
+    async def test_rebinding_preserves_identity_while_amendment_or_exit_is_pending(self):
+        original = parse_message(self.channel_message().raw_text, message_id=-123)[0]
+        self.state.upsert_signal(original, "fallback")
+        for kind in ("amendment", "exit"):
+            with self.subTest(kind=kind):
+                if kind == "amendment":
+                    self.state.save_entry_amendment(-123, {"signal_id": -123})
+                else:
+                    self.state.save_market_exit("pending", {"targets": [
+                        {"signal_id": -123, "signal_ids": [-123]},
+                    ]})
+                self.write_message()
+                with self.assertLogs("live.recovery", level="ERROR"):
+                    await recover_startup_message(self.path, self.executor,
+                                                  load_recent_messages=AsyncMock(return_value=[self.channel_message()]))
+                self.assertTrue(self.path.exists())
+                self.assertIsNotNone(self.state.get_signal(-123))
+                self.assertIsNone(self.state.get_signal(1475))
+                self.assertEqual([], self.gate.calls)
+                self.state.save_entry_amendment(-123, None)
+                self.state.save_market_exit("pending", None)
+
+    async def test_dry_run_channel_match_does_not_rebind_or_place_orders(self):
+        original = parse_message(self.channel_message().raw_text, message_id=-123)[0]
+        self.state.upsert_signal(original, "fallback")
+        dry = ActionExecutor(self.gate, self.state, replace(self.config, live_trading=False))
+        self.write_message()
+        await recover_startup_message(self.path, dry,
+                                      load_recent_messages=AsyncMock(return_value=[self.channel_message()]))
+        self.assertTrue(self.path.exists())
+        self.assertIsNotNone(self.state.get_signal(-123))
+        self.assertIsNone(self.state.get_signal(1475))
+        self.assertEqual([], self.gate.calls)
+
+    async def test_channel_nonmatches_keep_negative_fallback_and_warn(self):
+        text = self.channel_message().raw_text
+        messages = [self.channel_message(1480, variant) for variant in (
+            text.replace("10배", "12배"), text.replace("롱", "숏"),
+            text.replace("86.5K", "86.6K"), "비트 시장가 익절 ㄱㄱ",
+            "이더\n" + text, text.replace("비트코인", "이더리움"),
+            text.replace("5차매수", "6차매수"),
+        )]
+        self.write_message()
+        with self.assertLogs("live.recovery", level="WARNING") as logs:
+            await recover_startup_message(self.path, self.executor,
+                                          load_recent_messages=AsyncMock(return_value=messages))
+        self.assertTrue(any("channel match absent" in line for line in logs.output))
+        self.assertFalse(self.path.exists())
+        self.assertLess(self.state.active_signals()[0]["signal_id"], 0)
+
+    async def test_channel_lookup_failure_retains_file_without_placing_orders(self):
+        self.write_message()
+        with self.assertLogs("live.recovery", level="ERROR"):
+            await recover_startup_message(self.path, self.executor,
+                                          load_recent_messages=AsyncMock(side_effect=TimeoutError("lookup failed")))
+        self.assertTrue(self.path.exists())
+        self.assertEqual([], self.gate.calls)
+        self.assertEqual([], self.state.active_signals())
+
     async def test_missing_file_does_not_parse_or_call_exchange(self):
         with patch("live.recovery.parse_message") as parser:
             await recover_startup_message(self.path, self.executor)
@@ -236,7 +400,8 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(20, len(self.state.open_orders(kinds=("ENTRY",))))
             self.write_message("created while listener is running")
 
-        runner = SimpleNamespace(run=AsyncMock(side_effect=listen), close=AsyncMock())
+        runner = SimpleNamespace(run=AsyncMock(side_effect=listen), close=AsyncMock(),
+                                 recent_messages=AsyncMock(return_value=[]))
         with patch.object(entrypoint.Settings, "from_env", return_value=settings), patch.object(
             entrypoint, "PROJECT_ROOT", self.path.parent
         ), patch.object(entrypoint, "StateStore", return_value=self.state), patch.object(
@@ -251,7 +416,9 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         ) as recovery:
             await entrypoint.async_main()
         self.assertEqual(Decimal("40"), executor_constructor.call_args.args[2].first_order_weight_pct)
-        recovery.assert_awaited_once_with(self.path, self.executor)
+        recovery.assert_awaited_once_with(self.path, self.executor,
+                                         load_recent_messages=runner.recent_messages)
+        runner.recent_messages.assert_awaited_once_with(30)
         self.assertEqual("created while listener is running", self.path.read_text(encoding="utf-8"))
         runner.run.assert_awaited_once()
         runner.close.assert_awaited_once()

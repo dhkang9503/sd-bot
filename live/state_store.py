@@ -180,6 +180,36 @@ class StateStore:
                 if signal["status"] in {"ACTIVE", "PARTIAL"}
             ]
 
+    def rebind_recovered_signal(self, fallback_id: int, channel_id: int) -> None:
+        """Move a verified recovery identity and its owned orders atomically."""
+        if fallback_id >= 0 or channel_id <= 0:
+            raise ValueError("recovery rebinding requires a negative ID and a channel message ID")
+        with self._lock:
+            source = self._data["signals"].get(str(fallback_id))
+            if source is None:
+                raise RuntimeError("recovery fallback signal is missing")
+            if str(fallback_id) in self._data["entry_amendments"] or str(channel_id) in self._data["entry_amendments"]:
+                raise RuntimeError("cannot rebind recovery while entry amendment is pending")
+            if any(fallback_id in target["signal_ids"] or channel_id in target["signal_ids"]
+                   or target["signal_id"] in {fallback_id, channel_id}
+                   for journal in self._data["market_exits"].values() for target in journal["targets"]):
+                raise RuntimeError("cannot rebind recovery while market exit is pending")
+            destination = self._data["signals"].get(str(channel_id))
+            if (destination and destination["status"] in {"ACTIVE", "PARTIAL"}) or any(
+                order["signal_id"] == channel_id and order["status"] == "OPEN"
+                for order in self._data["orders"].values()
+            ):
+                raise RuntimeError("cannot rebind recovery onto another active signal or its orders")
+            self._data["signals"][str(channel_id)] = {
+                **source, "signal_id": channel_id,
+                "recovered_from_signal_id": fallback_id, "updated_at": time.time(),
+            }
+            del self._data["signals"][str(fallback_id)]
+            for order in self._data["orders"].values():
+                if order["signal_id"] == fallback_id:
+                    order["signal_id"] = channel_id
+            self._save()
+
     def upsert_signal(
         self,
         action: Action,

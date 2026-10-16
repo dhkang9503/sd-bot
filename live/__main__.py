@@ -99,7 +99,10 @@ async def async_main() -> None:
         await log_startup_account(settings, gateway, logger)
         await executor.resume_market_exits()
         await executor.resume_entry_amendments()
-        await recover_startup_message(PROJECT_ROOT / "recover_msg.txt", executor)
+        await recover_startup_message(
+            PROJECT_ROOT / "recover_msg.txt", executor,
+            load_recent_messages=runner.recent_messages,
+        )
         await runner.run()
     finally:
         await runner.close()

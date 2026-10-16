@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,7 @@ class TelegramRunnerAuthenticationTests(unittest.IsolatedAsyncioTestCase):
         runner.chat_id = -1003858255303
         runner.client = AsyncMock()
         runner.client.is_user_authorized.return_value = authorized
+        runner._processing_ready = asyncio.Event()
         return runner
 
     async def test_service_does_not_prompt_when_session_is_unauthorized(self) -> None:
@@ -41,6 +43,21 @@ class TelegramRunnerAuthenticationTests(unittest.IsolatedAsyncioTestCase):
         runner.client.connect.assert_awaited_once_with()
         runner.client.run_until_disconnected.assert_awaited_once_with()
 
+    async def test_recent_messages_connects_without_starting_message_processing(self) -> None:
+        runner = self.make_runner(authorized=True)
+        runner.client.get_messages.return_value = [SimpleNamespace(id=1475)]
+        messages = await runner.recent_messages(30)
+        self.assertEqual(1475, messages[0].id)
+        runner.client.get_messages.assert_awaited_once_with(runner.chat_id, limit=30)
+        runner.client.run_until_disconnected.assert_not_awaited()
+        self.assertFalse(runner._processing_ready.is_set())
+
+    async def test_recent_messages_does_not_prompt_if_session_is_unauthorized(self) -> None:
+        runner = self.make_runner(authorized=False)
+        with self.assertRaises(TelegramSessionUnauthorizedError):
+            await runner.recent_messages(30)
+        runner.client.get_messages.assert_not_awaited()
+
 
 class TelegramRunnerDeduplicationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -52,6 +69,8 @@ class TelegramRunnerDeduplicationTests(unittest.IsolatedAsyncioTestCase):
         self.runner.executor = AsyncMock()
         self.runner.executor.execute_many.return_value = []
         self.runner.state = self.state
+        self.runner._processing_ready = asyncio.Event()
+        self.runner._processing_ready.set()
         self.created = datetime(2026, 10, 1, 8, 23, 15, tzinfo=timezone.utc)
 
     async def asyncTearDown(self) -> None:
@@ -74,6 +93,21 @@ class TelegramRunnerDeduplicationTests(unittest.IsolatedAsyncioTestCase):
             reply_to_msg_id=None,
         )
         return SimpleNamespace(chat_id=self.runner.chat_id, message=message)
+
+    async def test_updates_wait_until_startup_recovery_finishes(self) -> None:
+        self.runner._processing_ready.clear()
+        task = asyncio.create_task(self.runner._on_message(self.event("잡담")))
+        try:
+            await asyncio.sleep(0)
+            self.runner.executor.execute_many.assert_not_awaited()
+            self.assertEqual({}, self.state._data["events"])
+            self.runner._processing_ready.set()
+            await task
+            self.runner.executor.execute_many.assert_awaited_once()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     async def test_hidden_reaction_update_is_ignored(self) -> None:
         text = "205승 2패 115연승"

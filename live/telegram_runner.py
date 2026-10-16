@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -40,6 +41,7 @@ class TelegramTradingRunner:
         self.chat_id = chat_id
         self.executor = executor
         self.state = state
+        self._processing_ready = asyncio.Event()
         # Receiving an update does not call send_read_acknowledge or mark_read.
         self.client = TelegramClient(
             str(session), api_id, api_hash, catch_up=True
@@ -51,7 +53,7 @@ class TelegramTradingRunner:
             self._on_message, events.MessageEdited(chats=chat_id)
         )
 
-    async def run(self) -> None:
+    async def _connect(self) -> None:
         # A systemd service has no interactive stdin. Never call start() here:
         # it prompts for a login code when the session is missing or expired.
         await self.client.connect()
@@ -64,6 +66,17 @@ class TelegramTradingRunner:
                 "then run: sudo systemctl reset-failed sd-bot.service && "
                 "sudo systemctl start sd-bot.service"
             )
+
+    async def recent_messages(self, limit: int) -> list[Any]:
+        await self._connect()
+        messages = await self.client.get_messages(self.chat_id, limit=limit)
+        LOGGER.info("startup recovery channel messages fetched chat_id=%s limit=%s count=%s",
+                    self.chat_id, limit, len(messages))
+        return messages
+
+    async def run(self) -> None:
+        await self._connect()
+        self._processing_ready.set()
         LOGGER.info("Telegram listener started chat_id=%s", self.chat_id)
         await self.client.run_until_disconnected()
 
@@ -88,6 +101,9 @@ class TelegramTradingRunner:
             message.reply_to_msg_id,
             digest,
         )
+        # Connecting for recovery also receives updates. Keep those callbacks
+        # queued until recovery finishes; history lookup itself never trades.
+        await self._processing_ready.wait()
 
         # Telegram may emit UpdateEditChannelMessage for reaction/view metadata
         # changes. Telethon exposes those as MessageEdited with edit_hide=True,
