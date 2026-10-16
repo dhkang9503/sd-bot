@@ -14,6 +14,17 @@ from .state_store import StateStore
 from .telegram_runner import TelegramTradingRunner
 
 
+class _QuietTelethonDifference(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno != logging.INFO:
+            return True
+        message = record.getMessage()
+        return not (
+            message == "Got difference for account updates"
+            or (message.startswith("Got difference for channel ") and message.endswith(" updates"))
+        )
+
+
 async def log_startup_account(
     settings: Settings, gateway: GateIOClient, logger: logging.Logger
 ) -> None:
@@ -52,6 +63,7 @@ async def async_main() -> None:
         level=getattr(logging, settings.log_level, logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    logging.getLogger("telethon.client.updates").addFilter(_QuietTelethonDifference())
     logger = logging.getLogger(__name__)
     logger.warning(
         "starting trading listener mode=%s chat_id=%s "
