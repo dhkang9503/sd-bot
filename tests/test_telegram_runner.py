@@ -109,32 +109,44 @@ class TelegramRunnerDeduplicationTests(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
-    async def test_hidden_reaction_update_is_ignored(self) -> None:
-        text = "205승 2패 115연승"
-        # A first-seen hidden update must leave a receipt and a skip reason,
-        # even though it never creates an event record or reaches the executor.
-        with self.assertLogs("live.telegram_runner", level="INFO") as first_logs:
-            await self.runner._on_message(
-                self.event(text, edit_date=self.created, edit_hide=True)
-            )
-        self.assertIn("message received chat_id=-1003858255303 message=1243", first_logs.output[0])
-        self.assertIn("event_type=SimpleNamespace", first_logs.output[0])
-        self.assertIn("edit_hide=True", first_logs.output[0])
-        self.assertIn("edit_date=" + self.created.isoformat(), first_logs.output[0])
-        self.assertIn("reply_to=None text_hash=", first_logs.output[0])
-        self.assertIn("reason=HIDDEN_EDIT", first_logs.output[1])
-        self.assertEqual({}, self.state._data["events"])
-        self.runner.executor.execute_many.assert_not_awaited()
-        await self.runner._on_message(self.event(text))
-        await self.runner._on_message(
-            self.event(
-                text,
-                edit_date=self.created + timedelta(seconds=4),
-                edit_hide=True,
-            )
-        )
+    async def test_first_seen_hidden_body_is_processed_and_repeats_are_deduplicated(self) -> None:
+        # Both NewMessage and MessageEdited may first arrive with edit_hide.
+        from telethon import events
+        for event_class in (events.NewMessage.Event, events.MessageEdited.Event):
+            with self.subTest(event_class=event_class.__qualname__):
+                event = self.event("평단가 ㄱㄱ", edit_date=self.created, edit_hide=True)
+                event.message.id = 1481 if event_class is events.NewMessage.Event else 1482
+                wrapper = object.__new__(event_class)
+                wrapper.__dict__.update(_init=False, message=event.message)
+                # Use the real event type while supplying a deterministic chat.
+                with patch.object(event_class, "chat_id", self.runner.chat_id):
+                    with self.assertLogs("live.telegram_runner", level="INFO") as logs:
+                        await self.runner._on_message(wrapper)
+                    self.assertTrue(any("raw_text=" in line for line in logs.output))
+                    self.assertTrue(any("parsed_actions=" in line for line in logs.output))
+                    self.assertIn("edit_hide=True", logs.output[0])
+                    self.assertIn("event_type=" + event_class.__qualname__, logs.output[0])
+                    with self.assertLogs("live.telegram_runner", level="INFO") as repeated:
+                        event.message.edit_date += timedelta(seconds=4)
+                        await self.runner._on_message(wrapper)
+                    self.assertTrue(any("reason=DUPLICATE_EVENT" in line for line in repeated.output))
+        self.assertEqual(2, self.runner.executor.execute_many.await_count)
+        self.assertEqual(2, len(self.state._data["events"]))
 
-        self.runner.executor.execute_many.assert_awaited_once()
+    async def test_changed_hidden_exit_body_is_processed_once_across_restart(self) -> None:
+        from live.trading_message_parser import ActionType
+        await self.runner._on_message(self.event("평단가 ㄱㄱ"))
+        event = self.event("비트 시장가 익절 ㄱㄱ", edit_date=self.created, edit_hide=True)
+        await self.runner._on_message(event)
+        actions = self.runner.executor.execute_many.await_args.args[0]
+        self.assertEqual(ActionType.CLOSE_MARKET, actions[0].type)
+        self.assertEqual(2, self.runner.executor.execute_many.await_count)
+        # Persistent body deduplication survives restart and visible/hidden flags.
+        self.runner.state = StateStore(Path(self.temp.name) / "state.json")
+        await self.runner._on_message(event)
+        event.message.edit_hide = False
+        await self.runner._on_message(event)
+        self.assertEqual(2, self.runner.executor.execute_many.await_count)
 
     async def test_same_text_with_different_edit_date_is_processed_once(self) -> None:
         text = "205승 2패 115연승"

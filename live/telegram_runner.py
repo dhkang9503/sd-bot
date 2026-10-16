@@ -88,7 +88,7 @@ class TelegramTradingRunner:
         text = message.raw_text or ""
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
         edit_hide = bool(getattr(message, "edit_hide", False))
-        # Log before either early return so INFO logs distinguish receipt from
+        # Log before deduplication so INFO logs distinguish receipt from
         # filtering. Keep the full body below, once per accepted message body.
         LOGGER.info(
             "message received chat_id=%s message=%s event_type=%s edit_hide=%s "
@@ -105,20 +105,11 @@ class TelegramTradingRunner:
         # queued until recovery finishes; history lookup itself never trades.
         await self._processing_ready.wait()
 
-        # Telegram may emit UpdateEditChannelMessage for reaction/view metadata
-        # changes. Telethon exposes those as MessageEdited with edit_hide=True,
-        # even though the Telegram UI does not mark the post as edited.
-        if message.edit_date is not None and edit_hide:
-            LOGGER.info(
-                "message=%s skipped reason=HIDDEN_EDIT chat_id=%s",
-                message.id,
-                event.chat_id,
-            )
-            return
-
         revision_time: datetime | None = message.edit_date or message.date
         revision = revision_time.isoformat() if revision_time else "unknown"
-        # A visible edit is only actionable when parser input changed. Excluding
+        # edit_hide controls the UI edited label, not whether text is actionable.
+        # Process every first-seen body, even if delivered as a hidden edit.
+        # Excluding
         # edit_date prevents reactions, views, or duplicate Telegram delivery
         # from executing an identical message again.
         event_key = f"{event.chat_id}:{message.id}:{digest}"
