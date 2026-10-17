@@ -112,8 +112,8 @@ API 키/시크릿/패스프레이즈/서명/텔레그램 API hash는 출력에�
 
 GitHub Actions의 **Collect bot diagnostics**는 서버를 읽기만 한다.
 
-1. GitHub Secret `SSH_KNOWN_HOSTS`에 기존 서버에서 별도로 확인한 SSH 호스트 키를 등록한다.
-   기존 배포의 SSH_HOST/SSH_USER/SSH_KEY를 함께 사용한다.
+1. 기존 배포의 GitHub Secrets `SSH_HOST`, `SSH_USER`, `SSH_KEY`를 그대로 사용한다.
+   호스트 키도 배포 액션과 동일하게 `ssh-keyscan`으로 가져오므로 추가 Secret은 필요 없다.
 2. Actions에서 현재 실행 회차, 최근 N분 또는 UTC 시간 범위와 거래소/신호 ID를 선택한다.
 3. 서비스 상태, 제한된 journal 구간, 신호/주문/큐 요약을 수집한다.
 4. 콘솔에는 요약과 최대 500개 관련 이벤트, artifact에는 전체 선택 구간을 저장한다.

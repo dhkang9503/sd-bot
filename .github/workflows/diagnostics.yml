@@ -37,7 +37,6 @@ jobs:
       SSH_HOST: ${{ secrets.SSH_HOST }}
       SSH_USER: ${{ secrets.SSH_USER }}
       SSH_KEY: ${{ secrets.SSH_KEY }}
-      SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
       INPUT_SCOPE: ${{ inputs.scope }}
       INPUT_MINUTES: ${{ inputs.minutes }}
       INPUT_SINCE: ${{ inputs.since }}
@@ -55,10 +54,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Pin the server's known host key; do not trust an unauthenticated scan.
-          test -n "$SSH_KNOWN_HOSTS"
+          # Use the same SSH secrets and host-key setup as the deployment workflow.
+          test -n "$SSH_HOST"
+          test -n "$SSH_USER"
+          test -n "$SSH_KEY"
+          umask 077
           printf '%s\n' "$SSH_KEY" | tr -d '\r' > "$RUNNER_TEMP/key"
-          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -H "$SSH_HOST" > "$RUNNER_TEMP/known_hosts"
+          test -s "$RUNNER_TEMP/known_hosts"
           chmod 600 "$RUNNER_TEMP/key" "$RUNNER_TEMP/known_hosts"
           python - <<'PY'
           import os, shlex, subprocess
@@ -102,4 +105,4 @@ jobs:
           if-no-files-found: ignore
       - name: Remove temporary SSH key
         if: always()
-        run: rm -f "$RUNNER_TEMP/key"
+        run: rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/known_hosts"
