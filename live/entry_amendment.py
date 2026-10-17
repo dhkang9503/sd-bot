@@ -16,8 +16,9 @@ from decimal import Decimal
 from fractions import Fraction
 from typing import Any, TYPE_CHECKING
 
-from .gateio_client import GateIOError
+from .exchange import ExchangeError
 from .trading_message_parser import Action, EntryLeg, Side
+from .logging_setup import event
 
 if TYPE_CHECKING:
     from .action_executor import ActionExecutor
@@ -31,9 +32,7 @@ def leg_record(leg: EntryLeg) -> dict[str, Any]:
 
 
 def entry_policy(config: Any) -> dict[str, Any]:
-    return {"grid_points": config.grid_points,
-            "first_order_weight_pct": str(config.first_order_weight_pct)
-                if config.grid_points >= 3 else "uniform"}
+    return {"grid_points": config.grid_points, "allocation": "uniform-v2"}
 
 
 class EntryAmender:
@@ -65,7 +64,7 @@ class EntryAmender:
             async with semaphore:
                 try:
                     return await self.refresh(order)
-                except (GateIOError, RuntimeError) as exc:
+                except (ExchangeError, RuntimeError) as exc:
                     LOGGER.warning("entry amendment fill unknown signal=%s order=%s error=%s",
                                    signal_id, order["local_id"], exc)
                     order["fill_known"] = False
@@ -73,28 +72,8 @@ class EntryAmender:
         return list(await asyncio.gather(*(inspect(order) for order in self.state.entry_orders(signal_id))))
 
     def requests(self, action: Action, capital: Decimal, spec: Any) -> list[dict[str, Any]]:
-        from .action_executor import _entry_grid_allocations
-        result = []
-        direction = 1 if action.side is Side.LONG else -1
-        for leg in action.entries:
-            allocations = _entry_grid_allocations(
-                leg.low, leg.high, self.config.grid_points, spec.price_step,
-                action.side, self.config.first_order_weight_pct,
-            )
-            for index, (price, share) in enumerate(allocations):
-                quantity = (Fraction(capital) * Fraction(leg.weight_pct) / 100
-                            * action.leverage * share
-                            / (Fraction(price) * Fraction(spec.quanto_multiplier)))
-                size = quantity.numerator // quantity.denominator
-                if size < max(1, int(spec.min_size)):
-                    continue
-                result.append({"step": leg.step, "grid_index": index,
-                               "size": direction * size, "price": str(price),
-                               "take_profit": str(action.take_profit) if action.take_profit else None,
-                               "stop_loss": str(action.stop_loss) if action.stop_loss else None})
-            if leg.weight_pct > 0 and not any(item["step"] == leg.step for item in result):
-                self.reject(f"entry leg {leg.step} is below minimum contract size")
-        return result
+        from .entry_grid import requests
+        return requests(action, capital, spec, self.config.grid_points)
 
     def margin(self, requests: list[dict[str, Any]], spec: Any, leverage: int) -> Decimal:
         return sum((Decimal(abs(item["size"])) * Decimal(item["price"])
@@ -149,7 +128,13 @@ class EntryAmender:
         steps = []
         unknown_mapping = any(order.get("step") is None for order in orders)
         for step in sorted(set(old) | set(desired)):
-            policy_changed = str(step) in policies and policies[str(step)] != policy
+            stored_policy = policies.get(str(step))
+            legacy_uniform = (stored_policy is not None
+                and stored_policy.get('grid_points') == self.config.grid_points
+                and (stored_policy.get('first_order_weight_pct') == 'uniform'
+                     or (stored_policy.get('first_order_weight_pct') is not None
+                         and Decimal(stored_policy['first_order_weight_pct']) * self.config.grid_points == 100)))
+            policy_changed = stored_policy is not None and stored_policy != policy and not legacy_uniform
             if old.get(step) == desired.get(step) and not policy_changed and not protection_changed:
                 continue
             leg_orders = [order for order in orders if order.get("step") == step]
@@ -228,6 +213,10 @@ class EntryAmender:
         )
         if not self.state.observe_entry_order(output["local_id"], snapshot):
             self.reject("amendment order acknowledgement has no reliable fill state")
+        event('ORDER_ACKNOWLEDGED', signal_id=journal['signal_id'], operation_id=output['local_id'],
+              order_id=snapshot.get('id_string') or snapshot.get('id'), step=output['step'],
+              grid_index=output['grid_index'], size=output['size'], price=output['price'],
+              status=snapshot.get('status'), remaining=snapshot.get('left'))
         output["phase"] = "acknowledged"
         output["gate_order_id"] = str(snapshot.get("id_string") or snapshot["id"])
         journal["had_fills"] = journal["had_fills"] or bool(self.state.get_order(output["local_id"])["filled_quantity"])
@@ -243,6 +232,7 @@ class EntryAmender:
             await self.bind(journal, output, snapshot)
             return
         await self.ensure_active(journal)
+        await self.executor.entry_checkpoint(journal["signal_id"], journal["symbol"])
         output["phase"] = "submitting"
         self.state.save_entry_amendment(journal["signal_id"], journal)
         try:
@@ -253,7 +243,7 @@ class EntryAmender:
                 take_profit=Decimal(output["take_profit"]) if output.get("take_profit") else None,
                 stop_loss=Decimal(output["stop_loss"]) if output.get("stop_loss") else None,
             )
-        except GateIOError as exc:
+        except ExchangeError as exc:
             # A definitive API validation/rate-limit rejection did not create an
             # order. Timeouts and server errors deliberately remain uncertain.
             if 400 <= exc.status < 500 and exc.status not in {408, 409}:
@@ -261,6 +251,7 @@ class EntryAmender:
                 self.state.save_entry_amendment(journal["signal_id"], journal)
             raise
         await self.bind(journal, output, snapshot)
+        await self.executor.entry_checkpoint(journal["signal_id"], journal["symbol"])
 
     async def ensure_active(self, journal: dict[str, Any]) -> None:
         signal = self.state.get_signal(journal["signal_id"])
@@ -329,7 +320,7 @@ class EntryAmender:
                     self.state.save_entry_amendment(signal_id, journal)
                     try:
                         snapshot = await self.gateway.cancel_futures_order(order["gate_order_id"])
-                    except GateIOError as exc:
+                    except ExchangeError as exc:
                         if exc.status != 404 and exc.label not in {"ORDER_FINISHED", "ORDER_NOT_FOUND"}:
                             raise
                         snapshot = await self.gateway.get_futures_order(order["gate_order_id"])
@@ -371,6 +362,8 @@ class EntryAmender:
             self.state.save_entry_amendment(signal_id, journal)
 
         await self.fit_pending_orders(journal, spec)
+        await self.executor.check_order_capacity(journal["symbol"], spec, sum(
+            out["phase"] == "planned" for step in journal["steps"] for out in step["outputs"]))
         for step in journal["steps"]:
             if step["phase"] == "done":
                 continue
@@ -409,6 +402,9 @@ class EntryAmender:
         LOGGER.info("entry amendment funds signal=%s available=%s reserve=%s required=%s "
                     "budget=%s shortfall=%s", journal["signal_id"], available, reserve,
                     required, budget, max(Decimal("0"), required - budget))
+        event('ENTRY_AMENDMENT_FUNDS', signal_id=journal['signal_id'], available=str(available),
+              reserve=str(reserve), required_margin=str(required), budget=str(budget),
+              shortfall=str(max(Decimal('0'),required-budget)))
         if required <= budget:
             return
         # Race restorations preserve original quantities; scale only replacement
@@ -440,6 +436,8 @@ class EntryAmender:
                 step["target"] = target
                 journal["entries"][str(step["step"])] = target
         self.state.save_entry_amendment(journal["signal_id"], journal)
+        event('ENTRY_AMENDMENT_SCALED', level=logging.WARNING, signal_id=journal['signal_id'],
+              factor=str(factor), entries=journal['entries'])
         LOGGER.warning("entry amendment scaled signal=%s factor=%s margin=%s entries=%s",
                        journal["signal_id"], factor,
                        self.margin(pending, spec, journal["leverage"]), journal["entries"])
@@ -474,7 +472,7 @@ class EntryAmender:
                 if output["phase"] == "submitting":
                     try:
                         snapshot = await self.gateway.get_futures_order("t-" + output["local_id"])
-                    except GateIOError as exc:
+                    except ExchangeError as exc:
                         if exc.status != 404 and exc.label != "ORDER_NOT_FOUND":
                             raise
                         # Never block a market exit on a missing uncertain POST.

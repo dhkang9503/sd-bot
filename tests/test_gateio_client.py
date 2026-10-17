@@ -29,7 +29,7 @@ class GatePositionResponseLoggingTests(unittest.IsolatedAsyncioTestCase):
     async def test_dict_response_is_logged_and_returned(self):
         payload = {"contract": "BTC_USDT", "size": "10", "mode": "single"}
         client = self.make_client(payload)
-        with self.assertLogs("live.gateio_client", level="INFO") as captured:
+        with self.assertLogs("live.gateio_client", level="DEBUG") as captured:
             result = await client.get_position("BTCUSDT")
         self.assertEqual(payload, result)
         log = captured.output[0]
@@ -45,7 +45,7 @@ class GatePositionResponseLoggingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(43, len(position))
         payload = [position]
         client = self.make_client(payload)
-        with self.assertLogs("live.gateio_client", level="INFO") as captured:
+        with self.assertLogs("live.gateio_client", level="DEBUG") as captured:
             with self.assertRaisesRegex(ValueError, "length 43; 2 is required"):
                 await client.get_position("ETHUSDT")
         log = captured.output[0]

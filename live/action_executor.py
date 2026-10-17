@@ -1,4 +1,4 @@
-"""Translate parser actions into guarded Gate.io futures operations."""
+"""Translate parser actions into exchange-neutral guarded futures operations."""
 
 from __future__ import annotations
 
@@ -11,10 +11,13 @@ from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from fractions import Fraction
 from typing import Any, Protocol
 
-from .gateio_client import ContractSpec, GateIOError
+from .exchange import ContractSpec, ExchangeError
 from .state_store import StateStore, action_json
 from .entry_amendment import EntryAmender, entry_policy
 from .market_exit import MarketExiter
+from .entry_submission import EntrySubmission
+from .trigger_submission import TriggerSubmission
+from .logging_setup import event, job_context
 from .trading_message_parser import (
     Action,
     ActionType,
@@ -89,6 +92,8 @@ class Gateway(Protocol):
 
     async def cancel_price_order(self, order_id: str) -> Any: ...
 
+    async def find_price_order(self, symbol: str, text: str) -> dict[str, Any]: ...
+
 
 @dataclass(frozen=True)
 class ExecutionConfig:
@@ -99,13 +104,11 @@ class ExecutionConfig:
     margin_mode: str
     duplicate_window_seconds: int
     trigger_expiration_seconds: int
-    first_order_weight_pct: Decimal = Decimal("25")
+    order_headroom: int = 0
 
     def __post_init__(self) -> None:
         if self.grid_points <= 0:
             raise ValueError("grid_points must be positive")
-        if not self.first_order_weight_pct.is_finite() or not 0 <= self.first_order_weight_pct <= 100:
-            raise ValueError("first_order_weight_pct must be between 0 and 100")
 
 @dataclass(frozen=True)
 class ExecutionResult:
@@ -143,32 +146,17 @@ def _grid(low: Decimal, high: Decimal, count: int, step: Decimal) -> tuple[Decim
 
 
 def _entry_grid_allocations(
-    low: Decimal,
-    high: Decimal,
-    count: int,
-    step: Decimal,
-    side: Side,
-    first_order_weight_pct: Decimal,
+    low: Decimal, high: Decimal, count: int, step: Decimal,
+    side: Side, *_removed_weight: Any,
 ) -> tuple[tuple[Decimal, Fraction], ...]:
-    """Return tick-rounded prices and exact shares of a leg's notional allocation."""
+    """Always equal notional shares; merge tick collisions without losing funds."""
     bottom, top = sorted((low, high))
-    if count <= 2 or bottom == top:
-        prices = _grid(bottom, top, count, step)
-        return tuple((price, Fraction(1, len(prices))) for price in prices)
-
-    distance = (top - bottom) / Decimal(count - 1)
-    first_index = count - 1 if side is Side.LONG else 0
-    first_share = Fraction(first_order_weight_pct) / 100
-    other_share = (1 - first_share) / (count - 1)
+    if count <= 1 or bottom == top:
+        return ((_round_price((bottom + top) / 2, step), Fraction(1)),)
     allocations: dict[Decimal, Fraction] = {}
     for index in range(count):
-        price = _round_price(bottom + distance * index, step)
-        if index == first_index:
-            share = first_share
-        else:
-            share = other_share
-        # Merge shares of grid points that tick rounding maps to one price.
-        allocations[price] = allocations.get(price, Fraction(0)) + share
+        price = _round_price(bottom + (top - bottom) * index / (count - 1), step)
+        allocations[price] = allocations.get(price, Fraction(0)) + Fraction(1, count)
     return tuple(allocations.items())
 
 
@@ -180,6 +168,27 @@ class ActionExecutor:
         # Telegram can deliver a new-message event and an edit nearly together.
         # Serial execution keeps cancellation, closing, and replacement atomic here.
         self._lock = asyncio.Lock()
+        self.checkpoint = None
+
+    async def entry_checkpoint(self, signal_id: int, symbol: str) -> None:
+        if self.checkpoint is not None:
+            await self.checkpoint(signal_id, symbol)
+
+    async def check_order_capacity(self, symbol: str, spec: ContractSpec, count: int) -> None:
+        if not spec.orders_limit or count == 0:
+            return
+        existing = await self.gateway.get_open_futures_orders(symbol)
+        allowed = spec.orders_limit - self.config.order_headroom
+        event('ORDER_CAPACITY', symbol=symbol, existing=len(existing), requested=count,
+              limit=spec.orders_limit, headroom=self.config.order_headroom)
+        if len(existing) + count > allowed:
+            raise ExecutionRejected(f'pending order limit: existing={len(existing)} requested={count} allowed={allowed}')
+
+    async def resume_entry_submissions(self) -> None:
+        if self.config.live_trading:
+            async with self._lock:
+                for signal_id in self.state.entry_submissions():
+                    await EntrySubmission(self).resume(int(signal_id))
 
     async def execute_many(
         self, actions: tuple[Action, ...], *, restore_entry: bool = False,
@@ -285,6 +294,9 @@ class ActionExecutor:
             return ExecutionResult(action.type, "review", action.reason or "review required")
 
         fingerprint = hashlib.sha256(action_json(action).encode("utf-8")).hexdigest()
+        operation = f'{job_context.get()}:{fingerprint}' if job_context.get() else None
+        if operation and self.state.operation_completed(operation):
+            return ExecutionResult(action.type, 'duplicate', 'durable job operation already completed')
         recovering_entry = restore_entry and action.type is ActionType.UPSERT_ENTRY_PLAN
         if not recovering_entry and self.state.is_recent_action(
             fingerprint, self.config.duplicate_window_seconds
@@ -303,6 +315,8 @@ class ActionExecutor:
             raise ExecutionRejected(f"unsupported action type: {action.type}")
 
         self.state.remember_action(fingerprint)
+        if operation:
+            self.state.complete_operation(operation)
         return result
 
     async def _upsert_entry(self, action: Action, *, restore_entry: bool = False) -> ExecutionResult:
@@ -337,11 +351,7 @@ class ActionExecutor:
             (leg.weight_pct for leg in action.entries), Decimal("0")
         )
         plan_json = action_json(action)
-        first_weight = (
-            str(self.config.first_order_weight_pct.normalize())
-            if self.config.grid_points >= 3 else "uniform"
-        )
-        plan_json += f"|ENTRY_GRID:{self.config.grid_points}:{first_weight}"
+        plan_json += f"|ENTRY_GRID:{self.config.grid_points}:uniform-v2"
         plan_hash = hashlib.sha256(plan_json.encode("utf-8")).hexdigest()
         if any(target["symbol"] == symbol
                for journal in self.state.market_exits().values() for target in journal["targets"]):
@@ -352,10 +362,20 @@ class ActionExecutor:
                 and previous["status"] in {"CLOSED", "CANCELLED"})
         ):
             raise ExecutionRejected("entry plan was cancelled by an exit or already terminated")
+        submissions = self.state.entry_submissions()
+        if str(action.signal_id) in submissions:
+            if submissions[str(action.signal_id)]['revision_hash'] != plan_hash:
+                raise ExecutionRejected('initial entry is incomplete; resolve it before editing')
+            count = await EntrySubmission(self).resume(action.signal_id)
+            return ExecutionResult(action.type, 'executed', f'resumed {count} entry orders')
+        if submissions:
+            raise ExecutionRejected('another initial entry is pending')
+
         pending = self.state.entry_amendments()
         if (previous and previous.get("last_entry_revision_hash", previous["plan_hash"]) == plan_hash
                 and previous["status"] in {"ACTIVE", "PARTIAL"}
                 and not previous.get("entry_edit_disabled")
+                and (not self.config.live_trading or previous.get("account_total_at_entry") is not None)
                 and str(action.signal_id) not in pending):
             return ExecutionResult(action.type, "unchanged", f"signal {action.signal_id}")
 
@@ -410,15 +430,9 @@ class ActionExecutor:
         spec = await self.gateway.get_contract(symbol)
         if spec.max_leverage > 0 and Decimal(action.leverage) > spec.max_leverage:
             raise ExecutionRejected(
-                f"leverage {action.leverage} exceeds Gate contract limit "
+                f"leverage {action.leverage} exceeds exchange contract limit "
                 f"{spec.max_leverage}"
             )
-
-        # Replace any bot-owned unfilled orders. This also cleans up a partial
-        # first attempt that failed before the signal row was committed.
-        await self._cancel_stored_orders(
-            signal_id=action.signal_id, symbols=(symbol,), kinds=("ENTRY",)
-        )
 
         await self.gateway.set_leverage(
             symbol, action.leverage, margin_mode=self.config.margin_mode
@@ -427,9 +441,9 @@ class ActionExecutor:
         account_total = _decimal_field(account, "total")
         account_available = _decimal_field(account, "available")
         if account_total <= 0:
-            raise ExecutionRejected("Gate futures account total balance is not positive")
+            raise ExecutionRejected("Exchange futures account total balance is not positive")
         if account_available < 0:
-            raise ExecutionRejected("Gate futures account available balance is negative")
+            raise ExecutionRejected("Exchange futures account available balance is negative")
 
         reserve = (
             account_total * self.config.margin_reserve_pct / Decimal("100")
@@ -455,99 +469,29 @@ class ActionExecutor:
             requested_margin,
         )
 
-        order_count = await self._place_entry_grid(
-            action, spec, plan_hash, usable_capital,
-        )
-        if order_count == 0:
-            raise ExecutionRejected(
-                "configured capital is too small for Gate's minimum contract size"
-            )
-        self.state.upsert_signal(
+        from .entry_grid import requests
+        outputs = requests(action, usable_capital, spec, self.config.grid_points)
+        if not outputs:
+            raise ExecutionRejected('entry plan has no executable orders')
+        await self.check_order_capacity(symbol, spec, len(outputs))
+        journal = {'signal_id': action.signal_id, 'symbol': symbol, 'revision_hash': plan_hash,
+                   'outputs': []}
+        for output in outputs:
+            identity = hashlib.sha256(f'{action.signal_id}:{plan_hash}:{output["step"]}:{output["grid_index"]}'.encode()).hexdigest()
+            local_id = (f'sd{action.signal_id}l{output["step"]}g{output["grid_index"]}{plan_hash[:5]}'[:26]
+                        if action.signal_id > 0 else 'sdi' + identity[:23])
+            journal['outputs'].append(dict(output, local_id=local_id, phase='planned'))
+        self.state.begin_entry(
             action,
-            plan_hash,
+            plan_hash, journal,
             account_total=account_total,
             planned_margin=requested_margin,
             sizing_capital=usable_capital,
             entry_policy=entry_policy(self.config),
             source_leverage=source_action.leverage,
         )
+        order_count = await EntrySubmission(self).resume(action.signal_id)
         return ExecutionResult(action.type, "executed", f"placed {order_count} entry orders")
-
-    async def _place_entry_grid(
-        self,
-        action: Action,
-        spec: ContractSpec,
-        plan_hash: str,
-        usable_capital: Decimal,
-    ) -> int:
-        assert action.signal_id is not None
-        assert action.leverage is not None
-        assert action.side is not None
-        symbol = action.symbols[0]
-        direction = 1 if action.side is Side.LONG else -1
-        placed = 0
-
-        for leg in action.entries:
-            allocations = _entry_grid_allocations(
-                leg.low, leg.high, self.config.grid_points, spec.price_step,
-                action.side, self.config.first_order_weight_pct,
-            )
-            leg_notional = (
-                usable_capital
-                * leg.weight_pct
-                / Decimal("100")
-                * Decimal(action.leverage)
-            )
-            minimum = int(spec.min_size.to_integral_value(rounding=ROUND_DOWN))
-            LOGGER.info(
-                "entry grid signal=%s step=%s side=%s allocations=%s",
-                action.signal_id, leg.step, action.side.value,
-                [{"price": str(price), "share_pct": str(Decimal(share.numerator) * 100 / share.denominator)}
-                 for price, share in allocations],
-            )
-            for index, (price, share) in enumerate(allocations):
-                raw_quantity = (
-                    Fraction(leg_notional) * share
-                    / (Fraction(price) * Fraction(spec.quanto_multiplier))
-                )
-                quantity = raw_quantity.numerator // raw_quantity.denominator
-                if quantity < max(1, minimum):
-                    LOGGER.warning(
-                        "entry point skipped below minimum signal=%s step=%s price=%s",
-                        action.signal_id,
-                        leg.step,
-                        price,
-                    )
-                    continue
-                local_id = (
-                    f"sd{action.signal_id}l{leg.step}g{index}{plan_hash[:5]}"
-                )[:26]
-                response = await self.gateway.create_futures_order(
-                    symbol=symbol,
-                    size=direction * quantity,
-                    price=price,
-                    tif="gtc",
-                    text=f"t-{local_id}",
-                    reduce_only=False,
-                    close=False,
-                    margin_mode=self.config.margin_mode,
-                    take_profit=action.take_profit,
-                    stop_loss=action.stop_loss,
-                )
-                self.state.add_order(
-                    local_id,
-                    action.signal_id,
-                    symbol,
-                    "ENTRY",
-                    response.get("id_string") or response.get("id"),
-                    step=leg.step, grid_index=index, size=direction * quantity,
-                    price=str(price),
-                    take_profit=str(action.take_profit) if action.take_profit else None,
-                    stop_loss=str(action.stop_loss) if action.stop_loss else None,
-                )
-                self.state.observe_entry_order(local_id, response)
-                placed += 1
-        return placed
 
     async def _cancel_entry(self, action: Action) -> ExecutionResult:
         symbols = await self._resolve_symbols(action, require_position=False)
@@ -559,6 +503,7 @@ class ActionExecutor:
             if signal["symbol"] in symbols and (action.signal_id is None or signal["signal_id"] == action.signal_id):
                 self.state.patch_signal(signal["signal_id"], entry_edit_disabled=True)
                 await EntryAmender(self).abandon(signal["signal_id"])
+                await EntrySubmission(self).abandon(signal["signal_id"])
         count = await self._cancel_stored_orders(
             signal_id=action.signal_id, symbols=symbols, kinds=("ENTRY",)
         )
@@ -591,9 +536,16 @@ class ActionExecutor:
         exiter = MarketExiter(self)
         fingerprint, journal, recovering = await exiter.prepare(action, symbols, following_actions)
         detail = await exiter.run(fingerprint, journal, recovering=recovering)
-        return ExecutionResult(action.type, "executed", detail)
+        status = 'executed' if journal['cancelled'] or any(t['can_close'] for t in journal['targets']) else 'ignored'
+        return ExecutionResult(action.type, status, detail)
 
     async def _set_trigger(self, action: Action) -> ExecutionResult:
+        if action.target is TargetKind.SIGNAL and action.signal_id is not None:
+            owner = self.state.get_signal(action.signal_id)
+            if owner is not None:
+                active = self.state.active_signal_for_symbol(owner['symbol'])
+                if owner['status'] not in {'ACTIVE','PARTIAL'} or (active and active['signal_id'] != action.signal_id):
+                    return ExecutionResult(action.type, 'ignored', 'stale protection target')
         symbols = await self._resolve_symbols(action, require_position=True)
         if not symbols:
             return ExecutionResult(action.type, "ignored", "no matching position")
@@ -607,9 +559,22 @@ class ActionExecutor:
         kind = "STOP" if action.type is ActionType.SET_STOP else "TP"
         placed = 0
         for symbol in symbols:
+            key = hashlib.sha256((str(job_context.get()) + action_json(action) + symbol).encode()).hexdigest()
+            if self.state.operation_completed('trigger:' + key):
+                placed += 1
+                continue
+            pending = self.state.trigger_submissions().get(key)
             position = await self.gateway.get_position(symbol)
             size = _decimal_field(position, "size")
             if size == 0:
+                if pending and pending['phase'] == 'submitting':
+                    raise ExecutionRejected('uncertain protection may have triggered; review required')
+                if pending:
+                    self.state.save_trigger_submission(key, None)
+                continue
+            if pending:
+                await TriggerSubmission(self).resume(key, pending)
+                placed += 1
                 continue
             trigger_price = (
                 _decimal_field(position, "entry_price")
@@ -627,26 +592,16 @@ class ActionExecutor:
             await self._cancel_stored_orders(
                 signal_id=action.signal_id, symbols=(symbol,), kinds=(kind,)
             )
-            local_id = f"sd{kind.lower()}{action.source_message_id or 0}{symbol[:3]}"[:26]
-            response = await self.gateway.create_price_order(
-                symbol=symbol,
-                position_size=size,
-                trigger_price=trigger_price,
-                fraction=action.fraction or Decimal("1"),
-                text=f"t-{local_id}",
-                margin_mode=self.config.margin_mode,
-                expiration=self.config.trigger_expiration_seconds,
-                rule=rule,
-            )
             active = self.state.active_signal_for_symbol(symbol)
             signal_id = action.signal_id or (active["signal_id"] if active else None)
-            self.state.add_order(
-                local_id,
-                signal_id,
-                symbol,
-                kind,
-                response.get("id_string") or response.get("id"),
-            )
+            if pending is None:
+                # Deterministic identity scoped to the requested trigger body.
+                pending = {'symbol': symbol, 'signal_id': signal_id,
+                    'position_size': str(size), 'trigger_price': str(trigger_price),
+                    'fraction': str(action.fraction or Decimal('1')), 'rule': rule, 'kind': kind,
+                    'text': 't-sdt' + key[:23], 'phase': 'planned'}
+                self.state.save_trigger_submission(key, pending)
+            await TriggerSubmission(self).resume(key, pending)
             placed += 1
         return ExecutionResult(action.type, "executed", f"placed {placed} {kind} orders")
 
@@ -703,7 +658,7 @@ class ActionExecutor:
                         response = await self.gateway.cancel_futures_order(gate_order_id)
                         if order["kind"] == "ENTRY" and isinstance(response, dict):
                             self.state.observe_entry_order(order["local_id"], response)
-                except GateIOError as exc:
+                except ExchangeError as exc:
                     if exc.status != 404 and exc.label not in {
                         "ORDER_NOT_FOUND",
                         "ORDER_FINISHED",

@@ -58,68 +58,76 @@ async def log_startup_account(
 
 
 async def async_main() -> None:
-    settings = Settings.from_env()
-    logging.basicConfig(
-        level=getattr(logging, settings.log_level, logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
-    logging.getLogger("telethon.client.updates").addFilter(_QuietTelethonDifference())
-    logger = logging.getLogger(__name__)
-    logger.warning(
-        "starting trading listener mode=%s chat_id=%s "
-        "reserve=%s%% max_leverage=%sx margin_mode=%s grid_points=%s first_order_weight=%s%%",
-        "LIVE" if settings.gate_live_trading else "DRY-RUN",
-        settings.telegram_chat_id,
-        settings.margin_reserve_pct,
-        settings.max_leverage,
-        settings.gate_margin_mode,
-        settings.entry_grid_points,
-        settings.entry_first_order_weight_pct,
-    )
+    from contextlib import suppress
+    from .dispatcher import ActionDispatcher
+    from .okx_client import OKXClient
+    from .logging_setup import configure_logging, event, exchange_context
+    from .runtime import recover_exchanges, heartbeat
 
-    state = StateStore(settings.state_file)
-    gateway = GateIOClient(
-        api_key=settings.gate_api_key,
-        api_secret=settings.gate_api_secret,
-        host=settings.gate_host,
-        settle=settings.gate_settle,
-        live_trading=settings.gate_live_trading,
-    )
-    executor = ActionExecutor(
-        gateway,
-        state,
-        ExecutionConfig(
-            live_trading=settings.gate_live_trading,
-            margin_reserve_pct=settings.margin_reserve_pct,
-            max_leverage=settings.max_leverage,
-            grid_points=settings.entry_grid_points,
-            first_order_weight_pct=settings.entry_first_order_weight_pct,
-            margin_mode=settings.gate_margin_mode,
-            duplicate_window_seconds=settings.duplicate_action_window_seconds,
-            trigger_expiration_seconds=settings.trigger_expiration_seconds,
-        ),
-    )
-    runner = TelegramTradingRunner(
-        api_id=settings.telegram_api_id,
-        api_hash=settings.telegram_api_hash,
-        session=settings.telegram_session,
-        chat_id=settings.telegram_chat_id,
-        executor=executor,
-        state=state,
-    )
+    settings = Settings.from_env()
+    root = logging.getLogger()
+    prior_handlers, prior_level = root.handlers[:], root.level
+    listener = configure_logging(settings.log_level)
+    logging.getLogger("telethon.client.updates").addFilter(_QuietTelethonDifference())
+    states, gateways, executors = {}, {}, {}
+    # Preserve the existing Gate path: no migration of live ownership records.
+    receipt_state = StateStore(settings.state_file)
+    dispatcher = runner = health_task = None
     try:
-        await log_startup_account(settings, gateway, logger)
-        await executor.resume_market_exits()
-        await executor.resume_entry_amendments()
-        await recover_startup_message(
-            PROJECT_ROOT / "recover_msg.txt", executor,
-            load_recent_messages=runner.recent_messages,
-        )
+        if settings.gate_enabled:
+            states['GATE'] = receipt_state if settings.gate_live_trading else StateStore(
+                settings.state_file.with_name(settings.state_file.stem + '.dryrun.json'))
+            gateways['GATE'] = GateIOClient(api_key=settings.gate_api_key,
+                api_secret=settings.gate_api_secret, host=settings.gate_host,
+                settle=settings.gate_settle, live_trading=settings.gate_live_trading)
+        if settings.okx_enabled:
+            if settings.okx_state_file.resolve() == settings.state_file.resolve():
+                raise ValueError('Gate and OKX state paths must differ')
+            okx_path = (settings.okx_state_file.with_name(settings.okx_state_file.stem + '.demo.json')
+                        if settings.okx_demo else settings.okx_state_file)
+            states['OKX'] = StateStore(okx_path if settings.okx_live_trading else
+                okx_path.with_name(okx_path.stem + '.dryrun.json'))
+            gateways['OKX'] = OKXClient(api_key=settings.okx_api_key, api_secret=settings.okx_api_secret,
+                passphrase=settings.okx_passphrase, host=settings.okx_host,
+                live_trading=settings.okx_live_trading, demo=settings.okx_demo)
+        for name, gateway in gateways.items():
+            executors[name] = ActionExecutor(gateway, states[name], ExecutionConfig(
+                live_trading=settings.gate_live_trading if name == 'GATE' else settings.okx_live_trading,
+                margin_reserve_pct=settings.margin_reserve_pct, max_leverage=settings.max_leverage,
+                grid_points=settings.entry_grid_points if name == 'GATE' else settings.okx_grid_points,
+                margin_mode='cross', duplicate_window_seconds=settings.duplicate_action_window_seconds,
+                trigger_expiration_seconds=settings.trigger_expiration_seconds,
+                order_headroom=settings.gate_order_headroom if name == 'GATE' else settings.okx_order_headroom))
+        dispatcher = ActionDispatcher(settings.queue_file, executors, receipt_state)
+        runner = TelegramTradingRunner(api_id=settings.telegram_api_id, api_hash=settings.telegram_api_hash,
+            session=settings.telegram_session, chat_id=settings.telegram_chat_id,
+            executor=dispatcher, state=receipt_state)
+        runner.signal_states = tuple(states.values())
+        # Each worker bootstraps independently. An unavailable exchange retains
+        # its durable queue and cannot prevent the other exchange from trading.
+        await recover_exchanges(settings, dispatcher, runner)
+        dispatcher.start()
+        event('BOT_STARTED', exchanges=list(executors), gate_grid=settings.entry_grid_points,
+              okx_grid=settings.okx_grid_points, reserve=settings.margin_reserve_pct)
+        health_task = asyncio.create_task(heartbeat(dispatcher, runner))
         await runner.run()
     finally:
-        await runner.close()
-        await gateway.close()
-        state.close()
+        if runner:
+            await runner.close()
+        if health_task:
+            health_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await health_task
+        if dispatcher:
+            await dispatcher.close()
+        for gateway in gateways.values():
+            await gateway.close()
+        for state in states.values():
+            state.close()
+        receipt_state.close()
+        listener.stop()
+        root.handlers[:] = prior_handlers
+        root.setLevel(prior_level)
 
 
 def main() -> None:

@@ -244,5 +244,43 @@ class TelegramRunnerDeduplicationTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+
+class QueuedReceiverTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = TelegramRunnerDeduplicationTests.asyncSetUp
+    asyncTearDown = TelegramRunnerDeduplicationTests.asyncTearDown
+    event = TelegramRunnerDeduplicationTests.event
+    # Run only the two additional integration cases on this subclass.
+    async def test_receiver_persists_both_jobs_without_waiting_for_orders(self):
+        from live.dispatcher import ActionDispatcher
+        gate,okx=AsyncMock(),AsyncMock()
+        dispatcher=ActionDispatcher(Path(self.temp.name)/'queue.sqlite3',{'GATE':gate,'OKX':okx},self.state)
+        self.runner.executor=dispatcher
+        try:
+            event=self.event('비트코인 롱 10배\n1차매수 80000~81000 비중20%')
+            await self.runner._on_message(event)
+            gate.execute_many.assert_not_awaited();okx.execute_many.assert_not_awaited()
+            self.assertEqual(2,dispatcher.db.execute('SELECT count(*) FROM jobs').fetchone()[0])
+            await self.runner._on_message(event)
+            self.assertEqual(2,dispatcher.db.execute('SELECT count(*) FROM jobs').fetchone()[0])
+        finally:await dispatcher.close()
+
+    async def test_receiver_preserves_order_while_hydration_is_waiting(self):
+        entered,release=asyncio.Event(),asyncio.Event()
+        calls=0
+        async def hydrate(actions):
+            nonlocal calls
+            calls+=1
+            if calls==1:
+                entered.set();await release.wait()
+        self.runner._hydrate_reply_signal=hydrate
+        first=asyncio.create_task(self.runner._on_message(self.event('첫 번째 메시지')))
+        await entered.wait()
+        second=asyncio.create_task(self.runner._on_message(self.event('두 번째 메시지')))
+        await asyncio.sleep(0)
+        self.assertEqual(1,calls)
+        release.set()
+        await asyncio.gather(first,second)
+        self.assertEqual(2,self.runner.executor.execute_many.await_count)
+
 if __name__ == "__main__":
     unittest.main()

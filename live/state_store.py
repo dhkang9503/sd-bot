@@ -24,8 +24,11 @@ def _empty_state() -> dict[str, Any]:
         "orders": {},
         "positions": {},
         "action_dedup": {},
+        "completed_operations": {},
         "last_reconciled_at": None,
         "entry_amendments": {},
+        "entry_submissions": {},
+        "trigger_submissions": {},
         "market_exits": {},
     }
 
@@ -38,6 +41,7 @@ class StateStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._data = self._load()
+        self._batch_depth = 0
 
     def _load(self) -> dict[str, Any]:
         if not self.path.exists():
@@ -52,15 +56,20 @@ class StateStore:
         # Version 1 files created before exchange reconciliation do not have
         # these fields. Add them in memory and persist them on the next change.
         data.setdefault("positions", {})
+        data.setdefault("completed_operations", {})
         data.setdefault("last_reconciled_at", None)
         data.setdefault("entry_amendments", {})
+        data.setdefault("entry_submissions", {})
+        data.setdefault("trigger_submissions", {})
         data.setdefault("market_exits", {})
-        for key in ("events", "signals", "orders", "positions", "action_dedup", "entry_amendments", "market_exits"):
+        for key in ("events", "signals", "orders", "positions", "action_dedup", "completed_operations", "entry_amendments", "entry_submissions", "trigger_submissions", "market_exits"):
             if not isinstance(data.get(key), dict):
                 raise RuntimeError(f"invalid trading state section: {key}")
         return data
 
     def _save(self) -> None:
+        if self._batch_depth:
+            return
         temporary = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
         try:
             with temporary.open("w", encoding="utf-8", newline="\n") as target:
@@ -194,6 +203,8 @@ class StateStore:
                    or target["signal_id"] in {fallback_id, channel_id}
                    for journal in self._data["market_exits"].values() for target in journal["targets"]):
                 raise RuntimeError("cannot rebind recovery while market exit is pending")
+            if str(fallback_id) in self._data['entry_submissions'] or str(channel_id) in self._data['entry_submissions']:
+                raise RuntimeError('cannot rebind recovery while initial entry is pending')
             destination = self._data["signals"].get(str(channel_id))
             if (destination and destination["status"] in {"ACTIVE", "PARTIAL"}) or any(
                 order["signal_id"] == channel_id and order["status"] == "OPEN"
@@ -386,6 +397,54 @@ class StateStore:
             if signal is None:
                 raise ValueError(f"unknown signal: {signal_id}")
             signal.update(changes, updated_at=time.time())
+            self._save()
+
+    def begin_entry(self, action: Action, plan_hash: str, journal: dict[str, Any], **fields) -> None:
+        # Signal identity and first-order intents become durable together.
+        with self._lock:
+            before = copy.deepcopy(self._data)
+            self._batch_depth += 1
+            try:
+                self.upsert_signal(action, plan_hash, **fields)
+                self.save_entry_submission(action.signal_id, journal)
+            except Exception:
+                self._data = before
+                raise
+            finally:
+                self._batch_depth -= 1
+            self._save()
+
+    def operation_completed(self, key: str) -> bool:
+        with self._lock:
+            return key in self._data['completed_operations']
+
+    def complete_operation(self, key: str) -> None:
+        with self._lock:
+            self._data['completed_operations'][key] = time.time()
+            self._save()
+
+    def trigger_submissions(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._data['trigger_submissions'])
+
+    def save_trigger_submission(self, key: str, output: dict[str, Any] | None) -> None:
+        with self._lock:
+            if output is None:
+                self._data['trigger_submissions'].pop(key, None)
+            else:
+                self._data['trigger_submissions'][key] = copy.deepcopy(output)
+            self._save()
+
+    def entry_submissions(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._data["entry_submissions"])
+
+    def save_entry_submission(self, signal_id: int, journal: dict[str, Any] | None) -> None:
+        with self._lock:
+            if journal is None:
+                self._data["entry_submissions"].pop(str(signal_id), None)
+            else:
+                self._data["entry_submissions"][str(signal_id)] = copy.deepcopy(journal)
             self._save()
 
     def entry_amendments(self) -> dict[str, dict[str, Any]]:

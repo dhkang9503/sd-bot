@@ -11,8 +11,11 @@ from decimal import Decimal, ROUND_DOWN
 from typing import Any, TYPE_CHECKING
 
 from .entry_amendment import EntryAmender
-from .gateio_client import GateIOError
+from .entry_submission import EntrySubmission
+from .trigger_submission import TriggerSubmission
+from .exchange import ExchangeError
 from .state_store import action_json
+from .logging_setup import job_context, event
 from .trading_message_parser import Action, ActionType, PriceMode, TargetKind
 
 if TYPE_CHECKING:
@@ -93,6 +96,8 @@ class MarketExiter:
                    "started_at": time.time(), "cancelled": 0, "targets": targets,
                    "followups": [json.loads(action_json(item)) for item in following
                                  if item.type in {ActionType.SET_STOP, ActionType.SET_TAKE_PROFIT}]}
+        journal['job_id'] = job_context.get()
+        journal['operation_key'] = f'{job_context.get()}:{fingerprint}' if job_context.get() else None
         self.state.save_market_exit(fingerprint, journal)
         return fingerprint, journal, False
 
@@ -157,7 +162,7 @@ class MarketExiter:
                 price=Decimal("0"), tif="ioc", text=text, reduce_only=True,
                 close=remaining == 0, margin_mode=self.executor.config.margin_mode,
             )
-        except GateIOError as exc:
+        except ExchangeError as exc:
             if 400 <= exc.status < 500 and exc.status not in {408, 409}:
                 target["pending_market"] = None
                 self.save(journal)
@@ -191,6 +196,8 @@ class MarketExiter:
             for signal_id in target["signal_ids"]:
                 try:
                     await EntryAmender(self.executor).abandon(signal_id)
+                    await EntrySubmission(self.executor).abandon(signal_id)
+                    await TriggerSubmission(self.executor).abandon(signal_id, target["symbol"])
                 except Exception as exc:
                     errors.append(exc)
                     LOGGER.exception("exit amendment cleanup failed signal=%s", signal_id)
@@ -198,6 +205,14 @@ class MarketExiter:
                 signal_id=target["signal_id"], symbols=(target["symbol"],),
                 kinds=("ENTRY", "STOP", "TP"), errors=errors,
             )
+            cleanup_attached = getattr(self.gateway, 'cancel_attached_protection', None)
+            if cleanup_attached is not None:
+                try:
+                    ids = [o['local_id'] for sid in target['signal_ids'] for o in self.state.entry_orders(sid)]
+                    await cleanup_attached(target['symbol'], ids)
+                except Exception as exc:
+                    errors.append(exc)
+                    LOGGER.exception('attached protection cleanup failed')
             self.save(journal)
 
         for target in journal["targets"]:
@@ -223,11 +238,18 @@ class MarketExiter:
                 remaining_orders = self.state.open_orders(
                     signal_id=target["signal_id"], symbols=(target["symbol"],), kinds=("ENTRY", "STOP", "TP"),
                 )
-                pending_amendments = self.state.entry_amendments()
+                pending_amendments = {**self.state.entry_amendments(), **self.state.entry_submissions()}
+                if any(t['symbol'] == target['symbol'] and (target['signal_id'] is None or t['signal_id'] == target['signal_id'])
+                       for t in self.state.trigger_submissions().values()):
+                    self.reject('uncertain protection order remains; cleanup requires review')
                 if remaining_orders or any(str(sid) in pending_amendments for sid in target["signal_ids"]):
                     self.reject(f"market exit order cleanup is incomplete: {target['symbol']}")
                 status = "CLOSED" if size == 0 or not self.current_target(target) else "PARTIAL"
                 self.executor._mark_signals((target["symbol"],), target["signal_id"], status)
+                event('EXIT_TARGET_RESULT', symbol=target['symbol'], message_id=journal['message_id'],
+                      target_matched=self.current_target(target), position_size=str(size),
+                      remaining=target['remaining'], market_requests=target['attempts'],
+                      cancelled=journal['cancelled'])
                 if status == "CLOSED":
                     for signal_id in target["signal_ids"]:
                         self.state.set_signal_status(signal_id, "CLOSED")
@@ -242,20 +264,27 @@ class MarketExiter:
         if any(not target["done"] for target in journal["targets"]):
             self.reject("market exit is pending; " + str(errors[-1] if errors else "incomplete cleanup"))
         if recovering:
-            for record in journal["followups"]:
-                action = Action(
-                    type=ActionType(record["type"]), source_message_id=record["source_message_id"],
-                    target=TargetKind(record["target"]), signal_id=record["signal_id"],
-                    symbols=tuple(record["symbols"]),
-                    price=Decimal(record["price"]) if record["price"] is not None else None,
-                    price_mode=PriceMode(record["price_mode"]) if record["price_mode"] else None,
-                    reason=record["reason"],
-                )
-                await self.executor._execute_locked(action)
+            scope = job_context.set(journal.get('job_id'))
+            try:
+                for record in journal["followups"]:
+                    action = Action(
+                        type=ActionType(record["type"]), source_message_id=record["source_message_id"],
+                        target=TargetKind(record["target"]), signal_id=record["signal_id"],
+                        symbols=tuple(record["symbols"]),
+                        price=Decimal(record["price"]) if record["price"] is not None else None,
+                        price_mode=PriceMode(record["price_mode"]) if record["price_mode"] else None,
+                        fraction=Decimal(record["fraction"]) if record.get("fraction") is not None else None,
+                        reason=record["reason"],
+                    )
+                    await self.executor._execute_locked(action)
+            finally:
+                job_context.reset(scope)
         self.state.remember_action(fingerprint)
         # Normal message processing executes the following TP/SL actions in
         # execute_many. Keep the journal until those actions also finish.
-        if recovering or not journal["followups"]:
+        if recovering:
+            if journal.get('operation_key'):
+                self.state.complete_operation(journal['operation_key'])
             self.state.save_market_exit(fingerprint, None)
         closed = sum(target["attempts"] > 0 for target in journal["targets"])
         detail = f"closed {closed} positions"

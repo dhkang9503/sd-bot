@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from dataclasses import replace
+from fractions import Fraction
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -148,8 +149,8 @@ class FakeGate:
 
 class EntryGridAllocationTests(unittest.TestCase):
     def test_rounding_collisions_merge_their_shares_without_losing_allocation(self):
-        for side, shares in ((Side.LONG, (Decimal("0.375"), Decimal("0.625"))),
-                             (Side.SHORT, (Decimal("0.25"), Decimal("0.75")))):
+        for side, shares in ((Side.LONG, (Fraction(1,3), Fraction(2,3))),
+                             (Side.SHORT, (Fraction(1,3), Fraction(2,3)))):
             with self.subTest(side=side):
                 result = _entry_grid_allocations(
                     Decimal("100"), Decimal("100.1"), 3, Decimal("0.1"), side, Decimal("25"),
@@ -170,7 +171,7 @@ class EntryGridAllocationTests(unittest.TestCase):
                                               Decimal("0.1"), side, Decimal("25"))
                 self.assertEqual(((Decimal("100"), Decimal("1")),), flat)
 
-    def test_zero_and_full_first_weight_preserve_total_allocation(self):
+    def test_legacy_weight_arguments_cannot_change_uniform_allocation(self):
         for weight in (Decimal("0"), Decimal("100")):
             for side in (Side.LONG, Side.SHORT):
                 with self.subTest(weight=weight, side=side):
@@ -178,7 +179,7 @@ class EntryGridAllocationTests(unittest.TestCase):
                                                     Decimal("0.1"), side, weight)
                     self.assertEqual(Decimal("1"), sum(share for _, share in result))
                     first_index = -1 if side is Side.LONG else 0
-                    self.assertEqual(weight / 100, result[first_index][1])
+                    self.assertEqual(Fraction(1,20), result[first_index][1])
 
 
 class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
@@ -435,9 +436,9 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
             leg_orders = orders[index * 3:(index + 1) * 3]
             self.assertEqual([Decimal("79000"), Decimal("80000"), Decimal("81000")],
                              [order["price"] for order in leg_orders])
-            for order, share in zip(leg_orders, (Decimal("0.375"), Decimal("0.375"), Decimal("0.25"))):
-                expected = int(Decimal("960") * weight / 100 * 10 * share
-                               / (order["price"] * Decimal("0.0001")))
+            for order, share in zip(leg_orders, (Decimal(1)/3, Decimal(1)/3, Decimal(1)/3)):
+                expected = int(Fraction(960) * weight / 100 * 10 / 3
+                               / Fraction(order["price"] * Decimal("0.0001")))
                 self.assertEqual(expected, order["size"])
 
     async def test_first_grid_deduplicates_coincident_tick_prices_like_other_legs(self):
@@ -452,14 +453,14 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([Decimal("80000")] * 5, [order["price"] for order in orders])
         self.assertEqual([240, 300, 240, 240, 180], [order["size"] for order in orders])
 
-    async def test_twenty_point_grid_reserves_first_share_for_every_leg_and_side(self):
+    async def test_twenty_point_grid_is_uniform_for_every_leg_and_side(self):
         original = self.five_leg_actions()[0]
         for side, first_pct in ((Side.LONG, Decimal("25")), (Side.SHORT, Decimal("40"))):
             with self.subTest(side=side):
                 gate = FakeGate()
                 state = StateStore(Path(self.temp.name) / f"weighted-{side.value}.json")
                 executor = ActionExecutor(gate, state, replace(
-                    self.executor.config, grid_points=20, first_order_weight_pct=first_pct,
+                    self.executor.config, grid_points=20,
                 ))
                 action = replace(original, side=side)
                 with self.assertLogs("live.action_executor", level="INFO") as logs:
@@ -473,16 +474,16 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(Decimal("81000"), leg_orders[-1]["price"])
                     for index, order in enumerate(leg_orders):
                         first = index == (19 if side is Side.LONG else 0)
-                        share = first_pct / 100 if first else (100 - first_pct) / 100 / 19
+                        share = Decimal("0.05")
                         expected = int(Decimal("960") * weight / 100 * 10 * share
                                        / (order["price"] * Decimal("0.0001")))
                         self.assertEqual(expected if side is Side.LONG else -expected, order["size"])
-                self.assertTrue(any("entry grid" in line for line in logs.output))
+                self.assertTrue(any("entry sizing" in line for line in logs.output))
                 self.assertEqual(["20", "25", "20", "20", "15"],
                                  [leg["weight_pct"] for leg in state.get_signal(2000)["entries"]])
                 state.close()
 
-    async def test_one_and_two_point_grids_ignore_first_weight_for_both_sides(self):
+    async def test_one_and_two_point_grids_are_uniform_for_both_sides(self):
         original = self.five_leg_actions()[0]
         for count in (1, 2):
             for side in (Side.LONG, Side.SHORT):
@@ -490,7 +491,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                     gate = FakeGate()
                     state = StateStore(Path(self.temp.name) / f"exception-{count}-{side.value}.json")
                     executor = ActionExecutor(gate, state, replace(
-                        self.executor.config, grid_points=count, first_order_weight_pct=Decimal("40"),
+                        self.executor.config, grid_points=count,
                     ))
                     await executor.execute_many((replace(original, side=side),))
                     orders = [data for name, data in gate.calls if name == "create_futures_order"]
@@ -511,7 +512,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         prior_hash = self.state.get_signal(2000)["plan_hash"]
         self.gate.calls.clear()
         changed = ActionExecutor(self.gate, self.state, replace(
-            self.executor.config, first_order_weight_pct=Decimal("40"),
+            self.executor.config, grid_points=5,
         ))
         with patch.object(self.state, "is_recent_action", return_value=False):
             result = await changed.execute_many(actions)
@@ -519,10 +520,9 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(prior_hash, self.state.get_signal(2000)["plan_hash"])
         self.assertEqual(20, len([call for call in self.gate.calls if call[0] == "cancel_futures_order"]))
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
-        self.assertEqual(20, len(orders))
-        # LONG upper price receives 40% of the first leg's $1,920 notional.
-        self.assertEqual(Decimal("81000"), orders[3]["price"])
-        self.assertEqual(94, orders[3]["size"])
+        self.assertEqual(25, len(orders))
+        self.assertEqual(Decimal("81000"), orders[4]["price"])
+        self.assertEqual(int(Decimal('960') * Decimal('.2') * 10 / 5 / Decimal('8.1')), orders[4]['size'])
 
     async def test_real_eth_message_is_skipped_and_preserves_btc_entry(self):
         await self.executor.execute_many(parse_record(MESSAGES[481]))

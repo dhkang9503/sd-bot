@@ -72,7 +72,7 @@ class ExecutionLeverageTests(unittest.IsolatedAsyncioTestCase):
         async def limited_contract(symbol):
             return ContractSpec('BTC_USDT', Decimal('.0001'), Decimal('.1'), Decimal('1'), Decimal('8'))
         self.gate.get_contract = limited_contract
-        with self.assertRaisesRegex(ExecutionRejected, 'Gate contract limit'):
+        with self.assertRaisesRegex(ExecutionRejected, 'exchange contract limit'):
             await self.executor.execute_many((self.entry,))
         self.assertEqual([], self.calls('set_leverage'))
         self.assertEqual([], self.calls('create_futures_order'))

@@ -72,9 +72,17 @@ jobs:
           mkdir -p /home/ubuntu/sd-bot
           REMOTE
 
+      - name: Record deployment version
+        run: printf '%s\n' "$GITHUB_SHA" > .bot_version
+
+      - name: Preserve configured state paths
+        run: |
+          ssh deploy-target 'python3 -' < deploy/preserve_state_paths.py > "$RUNNER_TEMP/state-filters"
+
       - name: Synchronize repository
         run: |
           rsync -az --delete --delete-delay --itemize-changes \
+            --filter="merge $RUNNER_TEMP/state-filters" \
             --exclude='/.git/' \
             --exclude='/.env' \
             --exclude='/recover_msg.txt' \
@@ -83,7 +91,9 @@ jobs:
             --exclude='*.session-journal' \
             --exclude='__pycache__/' \
             --exclude='*.pyc' \
-            --exclude='/live/trading_state.json' \
+            --exclude='/live/*.json' \
+            --exclude='/live/*.sqlite3*' \
+            --exclude='/live/.*.tmp' \
             --exclude='/live/.trading_state.json.*.tmp' \
             ./ deploy-target:/home/ubuntu/sd-bot/
 

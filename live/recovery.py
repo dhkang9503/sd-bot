@@ -32,16 +32,18 @@ async def recover_startup_message(
     executor: ActionExecutor,
     *,
     load_recent_messages: Callable[[int], Awaitable[Sequence[Any]]] | None = None,
-) -> None:
+    consume: bool = True,
+    reject_exit_after: float | None = None,
+) -> bool:
     # Called only at process startup. There is no polling or callback retry.
     try:
         raw_text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         LOGGER.info("startup recovery file absent path=%s", path)
-        return
+        return False
     except (OSError, UnicodeError):
         LOGGER.exception("startup recovery file unreadable path=%s", path)
-        return
+        return False
 
     LOGGER.info(
         "startup recovery path=%s raw_text=%s",
@@ -54,7 +56,7 @@ async def recover_startup_message(
             "startup recovery skipped reason=EXCLUDED_KEYWORD keyword=%s; file retained",
             keyword,
         )
-        return
+        return False
 
     # Pasted chat text can include Markdown, unlike Telethon's plain raw_text.
     text = raw_text.strip()
@@ -74,7 +76,7 @@ async def recover_startup_message(
                 "startup recovery is not an entry plan; file retained parsed_actions=%s",
                 "[" + ",".join(action_json(action) for action in actions) + "]",
             )
-            return
+            return False
         previous = executor.state.matching_entry_signal(actions[0])
         if previous and previous["signal_id"] > 0:
             message_id = previous["signal_id"]
@@ -113,6 +115,11 @@ async def recover_startup_message(
             else:
                 LOGGER.warning("startup recovery channel lookup unavailable fallback_signal=%s; reply mapping unavailable",
                                message_id)
+        owner = executor.state.get_signal(message_id)
+        if (reject_exit_after is not None and owner and owner.get('entry_edit_disabled')
+                and owner.get('updated_at', 0) >= reject_exit_after):
+            LOGGER.warning('startup recovery superseded by newer exit signal=%s; no reopening', message_id)
+            return True
         actions = (replace(actions[0], signal_id=message_id, source_message_id=message_id),)
         LOGGER.info(
             "startup recovery signal=%s parsed_actions=%s",
@@ -123,7 +130,7 @@ async def recover_startup_message(
             # Avoid storing a simulated ACTIVE signal that could suppress the
             # subsequent LIVE recovery. Preview only; keep the file for LIVE.
             LOGGER.info("DRY-RUN startup recovery parsed only; file retained")
-            return
+            return False
 
         # A deliberate recovery file may restore a terminated plan; Telegram
         # edits/re-deliveries are never allowed to reopen that same signal.
@@ -134,14 +141,17 @@ async def recover_startup_message(
         )
         if len(results) != 1 or results[0].status not in {"executed", "unchanged"}:
             LOGGER.warning("startup recovery was not executed; file retained")
-            return
+            return False
     except Exception:
         LOGGER.exception("startup recovery failed; file retained path=%s", path)
-        return
+        return False
 
+    if not consume:
+        return True
     try:
         path.unlink()
     except OSError:
         LOGGER.exception("startup recovery completed but file deletion failed path=%s", path)
     else:
         LOGGER.info("startup recovery completed; file deleted path=%s", path)
+        return True

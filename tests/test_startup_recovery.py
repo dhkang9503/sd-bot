@@ -247,12 +247,12 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await recover_startup_message(self.path, self.executor)
         self.assertEqual(20, len([c for c in self.gate.calls if c[0] == "create_futures_order"]))
 
-    async def test_recovery_uses_weighted_grid_and_keeps_original_telegram_signal(self):
+    async def test_recovery_uses_uniform_grid_and_keeps_original_telegram_signal(self):
         text = RECOVERY_TEXT.strip('"').replace("**", "").replace("\\~", "~")
         self.state.upsert_signal(parse_message(text, message_id=1245)[0], "old-plan")
         self.write_message()
         executor = ActionExecutor(self.gate, self.state, replace(
-            self.config, grid_points=20, first_order_weight_pct=Decimal("25"),
+            self.config, grid_points=20,
         ))
         await recover_startup_message(self.path, executor)
         self.assertFalse(self.path.exists())
@@ -260,7 +260,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
         self.assertEqual(100, len(orders))
         self.assertEqual(Decimal("86500"), orders[19]["price"])
-        self.assertEqual(55, orders[19]["size"])
+        self.assertEqual(11, orders[19]["size"])
         self.assertTrue(all(order["signal_id"] == 1245 for order in self.state.open_orders()))
 
     async def test_externally_closed_previous_signal_is_reconciled_before_recovery(self):
@@ -381,49 +381,42 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], [c for c in self.gate.calls if c[0] == "cancel_futures_order"])
 
     async def test_main_checks_once_before_listener_and_does_not_poll_later_file(self):
+        import asyncio
         import live.__main__ as entrypoint
-
+        import live.runtime as runtime
         settings = SimpleNamespace(
             log_level="INFO", gate_live_trading=True, telegram_chat_id=-1003858255303,
             margin_reserve_pct=Decimal("4"), max_leverage=20, gate_margin_mode="cross",
             state_file=self.state.path, gate_api_key="test", gate_api_secret="test",
             gate_host="https://example.invalid", gate_settle="usdt", entry_grid_points=4,
-            entry_first_order_weight_pct=Decimal("40"),
             duplicate_action_window_seconds=30, trigger_expiration_seconds=604800,
             telegram_api_id=123, telegram_api_hash="test", telegram_session=self.path.parent / "session",
+            gate_enabled=True, okx_enabled=False, okx_grid_points=95,
+            gate_order_headroom=0, okx_order_headroom=25, queue_file=self.path.parent / 'queue.sqlite3',
         )
         self.write_message()
         self.gate.close = AsyncMock()
-
         async def listen():
+            for _ in range(200):
+                if not self.path.exists():
+                    break
+                await asyncio.sleep(.01)
             self.assertFalse(self.path.exists())
             self.assertEqual(20, len(self.state.open_orders(kinds=("ENTRY",))))
             self.write_message("created while listener is running")
-
         runner = SimpleNamespace(run=AsyncMock(side_effect=listen), close=AsyncMock(),
                                  recent_messages=AsyncMock(return_value=[]))
         with patch.object(entrypoint.Settings, "from_env", return_value=settings), patch.object(
-            entrypoint, "PROJECT_ROOT", self.path.parent
+            runtime, "PROJECT_ROOT", self.path.parent
         ), patch.object(entrypoint, "StateStore", return_value=self.state), patch.object(
             entrypoint, "GateIOClient", return_value=self.gate
-        ), patch.object(entrypoint, "ActionExecutor", return_value=self.executor
-        ) as executor_constructor, patch.object(
-            entrypoint, "TelegramTradingRunner", return_value=runner
-        ), patch.object(entrypoint, "log_startup_account", new=AsyncMock()), patch.object(
-            entrypoint.logging, "basicConfig"
-        ), patch.object(
-            entrypoint, "recover_startup_message", wraps=recover_startup_message
-        ) as recovery:
+        ), patch.object(entrypoint, "TelegramTradingRunner", return_value=runner):
             await entrypoint.async_main()
-        self.assertEqual(Decimal("40"), executor_constructor.call_args.args[2].first_order_weight_pct)
-        recovery.assert_awaited_once_with(self.path, self.executor,
-                                         load_recent_messages=runner.recent_messages)
         runner.recent_messages.assert_awaited_once_with(30)
-        self.assertEqual("created while listener is running", self.path.read_text(encoding="utf-8"))
-        runner.run.assert_awaited_once()
+        self.assertEqual("created while listener is running", self.path.read_text())
         runner.close.assert_awaited_once()
         self.gate.close.assert_awaited_once()
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

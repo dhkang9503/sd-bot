@@ -1,0 +1,6 @@
+# Example only: affects ALL journal services on this server. Not auto-installed.
+# Review existing journald policies before using this as a drop-in.
+[Journal]
+Storage=persistent
+SystemMaxUse=512M
+MaxRetentionSec=14day

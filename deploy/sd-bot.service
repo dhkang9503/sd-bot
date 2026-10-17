@@ -1,5 +1,5 @@
 [Unit]
-Description=SD Telegram Gate.io trading bot
+Description=SD Telegram Gate and OKX trading bot
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=60
@@ -16,8 +16,12 @@ ExecStart=/home/ubuntu/sd-bot/.venv/bin/python -m live
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGINT
-TimeoutStopSec=30
+TimeoutStopSec=90
 UMask=0077
+StandardOutput=journal
+StandardError=journal
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=10000
 
 [Install]
 WantedBy=multi-user.target

@@ -72,7 +72,19 @@ class Settings:
     trigger_expiration_seconds: int
     state_file: Path
     log_level: str
-    entry_first_order_weight_pct: Decimal = Decimal("25")
+    gate_enabled: bool = True
+    okx_enabled: bool = False
+    okx_api_key: str | None = None
+    okx_api_secret: str | None = None
+    okx_passphrase: str | None = None
+    okx_host: str = 'https://www.okx.com'
+    okx_demo: bool = True
+    okx_live_trading: bool = False
+    okx_grid_points: int = 95
+    okx_state_file: Path = PROJECT_ROOT / 'live' / 'okx_state.json'
+    queue_file: Path = PROJECT_ROOT / 'live' / 'execution_queue.sqlite3'
+    gate_order_headroom: int = 0
+    okx_order_headroom: int = 25
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -80,23 +92,35 @@ class Settings:
         dedicated_account = _bool("GATE_DEDICATED_ACCOUNT", False)
         api_key = os.getenv("GATE_API_KEY")
         api_secret = os.getenv("GATE_API_SECRET")
-        margin_reserve_pct = _decimal("MARGIN_RESERVE_PCT", "4")
+        margin_reserve_pct = _decimal("MARGIN_RESERVE_PCT", "3")
         max_leverage = _int("MAX_LEVERAGE", 20)
-        grid_points = _int("ENTRY_GRID_POINTS", 4)
-        first_order_weight_pct = _decimal("ENTRY_FIRST_ORDER_WEIGHT_PCT", "25")
+        grid_points = _int("ENTRY_GRID_POINTS", 20)
+        gate_enabled = _bool('GATE_ENABLED', True)
+        okx_enabled = _bool('OKX_ENABLED', False)
+        okx_live = _bool('OKX_LIVE_TRADING', False)
+        okx_points = _int('OKX_ENTRY_GRID_POINTS', 95)
+        okx_headroom = _int('OKX_ORDER_HEADROOM', 25)
+        gate_headroom = _int('GATE_ORDER_HEADROOM', 0)
+        grid_points = _int('GATE_ENTRY_GRID_POINTS', grid_points)
+        if not gate_enabled and not okx_enabled:
+            raise ValueError('at least one exchange must be enabled')
+        if okx_points <= 0 or not 0 <= okx_headroom < 500 or gate_headroom < 0:
+            raise ValueError('invalid exchange grid or order headroom')
+        if okx_enabled and not all(os.getenv(k) for k in ('OKX_API_KEY', 'OKX_API_SECRET', 'OKX_PASSPHRASE')):
+            raise ValueError('OKX credentials are required when OKX_ENABLED=true')
+        if okx_enabled and okx_live and not _bool('OKX_DEDICATED_ACCOUNT', False):
+            raise ValueError('OKX_DEDICATED_ACCOUNT=true is required for live trading')
         margin_mode = os.getenv("GATE_MARGIN_MODE", "cross").strip().lower()
 
-        if margin_reserve_pct < 0 or margin_reserve_pct >= 100:
+        if not margin_reserve_pct.is_finite() or margin_reserve_pct < 0 or margin_reserve_pct >= 100:
             raise ValueError("MARGIN_RESERVE_PCT must be at least 0 and below 100")
         if max_leverage <= 0:
             raise ValueError("MAX_LEVERAGE must be positive")
         if grid_points <= 0:
             raise ValueError("ENTRY_GRID_POINTS must be positive")
-        if not first_order_weight_pct.is_finite() or not 0 <= first_order_weight_pct <= 100:
-            raise ValueError("ENTRY_FIRST_ORDER_WEIGHT_PCT must be between 0 and 100")
         if margin_mode != "cross":
             raise ValueError("this bot requires GATE_MARGIN_MODE=cross")
-        if live_trading:
+        if live_trading and gate_enabled:
             if not api_key or not api_secret:
                 raise ValueError(
                     "GATE_API_KEY and GATE_API_SECRET are required for live trading"
@@ -127,7 +151,13 @@ class Settings:
             margin_reserve_pct=margin_reserve_pct,
             max_leverage=max_leverage,
             entry_grid_points=grid_points,
-            entry_first_order_weight_pct=first_order_weight_pct,
+            gate_enabled=gate_enabled, okx_enabled=okx_enabled,
+            okx_api_key=os.getenv('OKX_API_KEY'), okx_api_secret=os.getenv('OKX_API_SECRET'),
+            okx_passphrase=os.getenv('OKX_PASSPHRASE'), okx_host=os.getenv('OKX_API_HOST', 'https://www.okx.com').rstrip('/'),
+            okx_demo=_bool('OKX_DEMO', True), okx_live_trading=okx_live,
+            okx_grid_points=okx_points, okx_order_headroom=okx_headroom, gate_order_headroom=gate_headroom,
+            okx_state_file=Path(os.getenv('OKX_STATE_FILE', str(PROJECT_ROOT / 'live' / 'okx_state.json'))),
+            queue_file=Path(os.getenv('EXECUTION_QUEUE_FILE', str(PROJECT_ROOT / 'live' / 'execution_queue.sqlite3'))),
             duplicate_action_window_seconds=_int(
                 "DUPLICATE_ACTION_WINDOW_SECONDS", 30
             ),

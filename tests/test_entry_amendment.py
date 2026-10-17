@@ -112,8 +112,7 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
     async def test_four_to_five_recovery_scales_after_all_cancellations(self):
         from types import SimpleNamespace
         from live.recovery import recover_startup_message
-        self.config = replace(self.config, grid_points=20,
-                              first_order_weight_pct=Decimal("5"), margin_reserve_pct=Decimal("3"))
+        self.config = replace(self.config, grid_points=20, margin_reserve_pct=Decimal("3"))
         self.executor = ActionExecutor(self.gate, self.state, self.config)
         text = "비트코인 롱 10배\n" + "\n".join(
             f"{i}차매수 {low}~{high} 비중20%" for i, low, high in

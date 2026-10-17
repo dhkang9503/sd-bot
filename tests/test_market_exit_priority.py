@@ -309,7 +309,7 @@ class MarketExitPriorityTests(unittest.IsolatedAsyncioTestCase):
         create_trigger = self.gate.create_price_order
 
         async def failed_trigger(**kwargs):
-            raise GateIOError(500, "TEST_TRIGGER_FAILURE", "retry later")
+            raise GateIOError(400, "TEST_TRIGGER_REJECTION", "definitive rejection; retry later")
         self.gate.create_price_order = failed_trigger
         with self.assertRaises(GateIOError):
             await self.executor.execute_many(parse_message("비트 반익반본 ㄱㄱ", message_id=2000))

@@ -6,3 +6,12 @@ __pycache__/
 live/trading_state.json
 live/.trading_state.json.*.tmp
 recover_msg.txt
+
+live/okx_state.json
+live/execution_queue.sqlite3*
+live/.*.tmp
+.bot_version
+diagnostics.jsonl
+
+live/*.dryrun.json
+live/*.demo.json

@@ -1,53 +1,46 @@
 from __future__ import annotations
-
 import os
 import unittest
-from dataclasses import replace
 from decimal import Decimal
+from dataclasses import replace
 from unittest.mock import patch
-
-from live.action_executor import ExecutionConfig
 from live.config import Settings
+from live.action_executor import ExecutionConfig
 
-
-class EntryGridConfigTests(unittest.TestCase):
-    def settings(self, **overrides: str) -> Settings:
-        env = {"TELEGRAM_API_ID": "123", "TELEGRAM_API_HASH": "test", **overrides}
-        with patch.dict(os.environ, env, clear=True):
+class ConfigTests(unittest.TestCase):
+    def settings(self, **values):
+        with patch.dict(os.environ, {'TELEGRAM_API_ID':'123','TELEGRAM_API_HASH':'test',**values}, clear=True):
             return Settings.from_env()
 
-    def test_missing_first_order_weight_defaults_to_twenty_five_percent(self):
-        settings = self.settings()
-        self.assertEqual(Decimal("25"), settings.entry_first_order_weight_pct)
-        self.assertEqual(4, settings.entry_grid_points)
+    def test_removed_first_weight_does_not_affect_configuration(self):
+        for value in ('25','abc','NaN','100'):
+            self.assertFalse(hasattr(self.settings(ENTRY_FIRST_ORDER_WEIGHT_PCT=value), 'entry_first_order_weight_pct'))
 
-    def test_custom_decimal_weight_and_grid_count_are_read_from_environment(self):
-        settings = self.settings(ENTRY_FIRST_ORDER_WEIGHT_PCT="37.5", ENTRY_GRID_POINTS="20")
-        self.assertEqual(Decimal("37.5"), settings.entry_first_order_weight_pct)
-        self.assertEqual(20, settings.entry_grid_points)
+    def test_exchange_grid_defaults_and_legacy_gate_override(self):
+        s = self.settings(ENTRY_GRID_POINTS='20')
+        self.assertEqual(20, s.entry_grid_points)
+        self.assertEqual(95, s.okx_grid_points)
+        self.assertFalse(s.okx_enabled)
+        self.assertTrue(s.okx_demo)
+        self.assertEqual(30, self.settings(ENTRY_GRID_POINTS='20',GATE_ENTRY_GRID_POINTS='30').entry_grid_points)
 
-    def test_zero_and_full_weight_are_valid_explicit_settings(self):
-        for value in ("0", "100"):
-            with self.subTest(value=value):
-                self.assertEqual(Decimal(value), self.settings(
-                    ENTRY_FIRST_ORDER_WEIGHT_PCT=value,
-                ).entry_first_order_weight_pct)
+    def test_invalid_grid_and_reserve_rejected(self):
+        for key,value in [('ENTRY_GRID_POINTS','0'),('OKX_ENTRY_GRID_POINTS','0'),('MARGIN_RESERVE_PCT','NaN'),
+                          ('OKX_ORDER_HEADROOM','500'),('GATE_ORDER_HEADROOM','-1')]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.settings(**{key:value})
+        with self.assertRaises(ValueError):
+            replace(ExecutionConfig(False,Decimal('3'),20,20,'cross',30,600),grid_points=0)
 
-    def test_invalid_first_order_weights_are_rejected_before_startup(self):
-        for value in ("", "abc", "-0.1", "100.1", "NaN", "sNaN", "Infinity", "-Infinity"):
-            with self.subTest(value=value), self.assertRaisesRegex(
-                ValueError, "ENTRY_FIRST_ORDER_WEIGHT_PCT",
-            ):
-                self.settings(ENTRY_FIRST_ORDER_WEIGHT_PCT=value)
+    def test_enabled_okx_requires_credentials_and_dedicated_live_account(self):
+        with self.assertRaises(ValueError):
+            self.settings(OKX_ENABLED='true')
+        keys = dict(OKX_ENABLED='true',OKX_API_KEY='k',OKX_API_SECRET='s',OKX_PASSPHRASE='p')
+        self.assertTrue(self.settings(**keys).okx_enabled)
+        with self.assertRaises(ValueError):
+            self.settings(**keys,OKX_LIVE_TRADING='true')
+        self.assertTrue(self.settings(**keys,OKX_LIVE_TRADING='true',OKX_DEDICATED_ACCOUNT='true').okx_live_trading)
 
-    def test_execution_config_rejects_invalid_weights_and_grid_count(self):
-        base = ExecutionConfig(False, Decimal("4"), 20, 4, "cross", 30, 604800)
-        for value in (Decimal("-1"), Decimal("101"), Decimal("NaN"), Decimal("Infinity")):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "first_order_weight_pct"):
-                replace(base, first_order_weight_pct=value)
-        with self.assertRaisesRegex(ValueError, "grid_points"):
-            replace(base, grid_points=0)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_at_least_one_exchange_enabled(self):
+        with self.assertRaises(ValueError):
+            self.settings(GATE_ENABLED='false')

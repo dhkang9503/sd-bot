@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -18,21 +19,12 @@ import aiohttp
 LOGGER = logging.getLogger(__name__)
 
 
-class GateIOError(RuntimeError):
-    def __init__(self, status: int, label: str, detail: str):
-        super().__init__(f"Gate API error {status} {label}: {detail}")
-        self.status = status
-        self.label = label
-        self.detail = detail
+from .exchange import ContractSpec, ExchangeError
+from .logging_setup import event
 
 
-@dataclass(frozen=True)
-class ContractSpec:
-    contract: str
-    quanto_multiplier: Decimal
-    price_step: Decimal
-    min_size: Decimal
-    max_leverage: Decimal
+class GateIOError(ExchangeError):
+    pass
 
 
 def gate_contract(symbol: str) -> str:
@@ -70,6 +62,8 @@ class GateIOClient:
         self.timeout = aiohttp.ClientTimeout(total=timeout_seconds)
         self._session: aiohttp.ClientSession | None = None
         self._contracts: dict[str, ContractSpec] = {}
+        self._rate_locks = {}
+        self._rate_last = {}
 
     async def __aenter__(self) -> "GateIOClient":
         await self.open()
@@ -111,6 +105,24 @@ class GateIOClient:
         body: Mapping[str, Any] | None = None,
         private: bool = False,
     ) -> Any:
+        # Per-endpoint private GET budget is 200/10s. Normalize order IDs
+        # so an audit cannot bypass pacing by querying different orders.
+        route = path
+        if '/orders/' in route:
+            route = route.split('/orders/')[0] + '/orders/{id}'
+        if '/positions/' in route:
+            route = route.split('/positions/')[0] + '/positions/{id}'
+        key = method.upper() + route
+        lock = self._rate_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            interval = .055 if method.upper() == 'GET' else .012
+            delay = interval - (time.monotonic() - self._rate_last.get(key, 0))
+            if delay > 0:
+                await asyncio.sleep(delay)
+            self._rate_last[key] = time.monotonic()
+        started = time.monotonic()
+        event('API_REQUEST', method=method, path=route, operation_id=(body or {}).get('text'),
+              symbol=(body or {}).get('contract'), size=(body or {}).get('size'), price=(body or {}).get('price'))
         await self.open()
         assert self._session is not None
 
@@ -137,7 +149,7 @@ class GateIOClient:
             if method.upper() == "GET" and path.startswith(
                 f"/futures/{self.settle}/positions/"
             ):
-                LOGGER.info(
+                LOGGER.debug(
                     "Gate position response method=%s path=%s status=%s response_type=%s body=%s",
                     method.upper(),
                     path,
@@ -145,6 +157,11 @@ class GateIOClient:
                     type(data).__name__,
                     json.dumps(raw, ensure_ascii=False),
                 )
+            if method.upper() == 'GET' and '/positions/' in path and not isinstance(data, dict):
+                LOGGER.error('unexpected position response type=%s body=%s', type(data).__name__, raw)
+            event("API_RESPONSE", method=method, path=route, status=response.status,
+                  elapsed_ms=(time.monotonic()-started)*1000,
+                  error_code=data.get("label") if isinstance(data, dict) else None)
             if response.status >= 400:
                 label = data.get("label", "UNKNOWN") if isinstance(data, dict) else "UNKNOWN"
                 detail = data.get("message", raw) if isinstance(data, dict) else raw
@@ -168,6 +185,8 @@ class GateIOClient:
             price_step=Decimal(str(data["order_price_round"])),
             min_size=Decimal(str(data.get("order_size_min", "1"))),
             max_leverage=Decimal(str(data.get("leverage_max", "0"))),
+            orders_limit=int(data.get("orders_limit", 0)),
+            max_size=int(data.get("order_size_max", 0)),
         )
         self._contracts[contract] = spec
         return spec
@@ -317,6 +336,7 @@ class GateIOClient:
         margin_mode: str,
         expiration: int,
         rule: int,
+        trigger_kind: str | None = None,
     ) -> dict[str, Any]:
         self._require_live()
         full_close = fraction >= Decimal("1")
@@ -359,6 +379,14 @@ class GateIOClient:
             private=True,
         )
         return dict(data)
+
+    async def find_price_order(self, symbol: str, text: str) -> dict[str, Any]:
+        for row in await self.get_open_price_orders(symbol):
+            if (row.get('initial') or {}).get('text') == text:
+                return row
+        # Missing after an uncertain POST may mean it already triggered. Never
+        # recreate an order based only on its absence from the open list.
+        raise GateIOError(408, 'TRIGGER_UNCONFIRMED', 'uncertain trigger is not in open orders; review required')
 
     async def cancel_price_order(self, order_id: str) -> Any:
         self._require_live()

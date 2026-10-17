@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -84,6 +85,7 @@ class TelegramTradingRunner:
         await self.client.disconnect()
 
     async def _on_message(self, event: Any) -> None:
+        self.last_received = time.time()
         message = event.message
         text = message.raw_text or ""
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
@@ -100,11 +102,23 @@ class TelegramTradingRunner:
             message.edit_date.isoformat() if message.edit_date else None,
             message.reply_to_msg_id,
             digest,
+            extra={'event': 'MESSAGE_RECEIVED', 'fields': {
+                'chat_id': event.chat_id, 'message_id': message.id,
+                'event_type': type(event).__qualname__, 'edit_hide': edit_hide,
+                'edit_date': message.edit_date.isoformat() if message.edit_date else None,
+                'reply_to': message.reply_to_msg_id, 'text_hash': digest}},
         )
         # Connecting for recovery also receives updates. Keep those callbacks
         # queued until recovery finishes; history lookup itself never trades.
         await self._processing_ready.wait()
 
+        if not hasattr(self, '_message_lock'):
+            self._message_lock = asyncio.Lock()
+        async with self._message_lock:
+            await self._process_message(event, text, digest)
+
+    async def _process_message(self, event: Any, text: str, digest: str) -> None:
+        message = event.message
         revision_time: datetime | None = message.edit_date or message.date
         revision = revision_time.isoformat() if revision_time else "unknown"
         # edit_hide controls the UI edited label, not whether text is actionable.
@@ -114,9 +128,10 @@ class TelegramTradingRunner:
         # from executing an identical message again.
         event_key = f"{event.chat_id}:{message.id}:{digest}"
 
-        if not self.state.claim_event(
-            event_key, int(event.chat_id), int(message.id), revision
-        ):
+        queued = getattr(self.executor, 'manages_event_dedup', False) is True
+        duplicate = (self.executor.has_delivery(event_key) if queued else not self.state.claim_event(
+            event_key, int(event.chat_id), int(message.id), revision))
+        if duplicate:
             LOGGER.info(
                 "message=%s skipped reason=DUPLICATE_EVENT chat_id=%s",
                 message.id,
@@ -129,9 +144,12 @@ class TelegramTradingRunner:
                 "message=%s raw_text=%s",
                 message.id,
                 json.dumps(text, ensure_ascii=False),
+                extra={'event':'MESSAGE_BODY','fields':{'message_id':message.id,'raw_text':text}},
             )
             keyword = ignored_message_keyword(text)
             if keyword:
+                if queued:
+                    await self.executor.dispatch((), event_key)
                 self.state.finish_event(event_key)
                 LOGGER.info(
                     "message=%s skipped reason=EXCLUDED_KEYWORD keyword=%s",
@@ -148,9 +166,15 @@ class TelegramTradingRunner:
                 "message=%s parsed_actions=%s",
                 message.id,
                 "[" + ",".join(action_json(action) for action in actions) + "]",
+                extra={'event':'ACTIONS_PARSED','fields':{'message_id':message.id,
+                    'actions':[json.loads(action_json(a)) for a in actions]}},
             )
             await self._hydrate_reply_signal(actions)
-            results = await self.executor.execute_many(actions)
+            if queued:
+                await self.executor.dispatch(actions, event_key)
+                results = []
+            else:
+                results = await self.executor.execute_many(actions)
             self.state.finish_event(event_key)
             LOGGER.info(
                 "message=%s actions=%s",
@@ -165,9 +189,11 @@ class TelegramTradingRunner:
         missing_ids = {
             action.signal_id
             for action in actions
-            if action.target is TargetKind.SIGNAL
+            if action.type is not ActionType.UPSERT_ENTRY_PLAN
+            and action.target is TargetKind.SIGNAL
             and action.signal_id is not None
-            and self.state.get_signal(action.signal_id) is None
+            and any(state.get_signal(action.signal_id) is None for state in
+                    getattr(self, "signal_states", (self.state,)))
         }
         for signal_id in missing_ids:
             original = await self.client.get_messages(self.chat_id, ids=signal_id)
@@ -189,7 +215,9 @@ class TelegramTradingRunner:
             if entry is None:
                 continue
             plan_hash = hashlib.sha256(action_json(entry).encode("utf-8")).hexdigest()
-            self.state.upsert_signal(entry, plan_hash)
+            for state in getattr(self, 'signal_states', (self.state,)):
+                if state.get_signal(signal_id) is None:
+                    state.upsert_signal(entry, plan_hash)
             LOGGER.info(
                 "restored reply target without replaying entry signal=%s symbol=%s",
                 signal_id,
