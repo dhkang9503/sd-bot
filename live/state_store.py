@@ -414,6 +414,71 @@ class StateStore:
                 self._batch_depth -= 1
             self._save()
 
+    def acknowledge_entry_order(
+        self, journal: dict[str, Any], output: dict[str, Any],
+        snapshot: Mapping[str, Any], *, amendment: bool = False,
+    ) -> bool:
+        """Commit order ownership, fills and submission progress in one write.
+
+        The caller has already persisted the submitting intent before POST.
+        Invalid acknowledgements or failed writes leave that intent uncertain,
+        so a retry discovers the accepted order instead of submitting it again.
+        """
+        signal_id, local_id = journal["signal_id"], output["local_id"]
+        section = "entry_amendments" if amendment else "entry_submissions"
+        key = str(signal_id)
+        with self._lock:
+            previous_journal = self._data[section].get(key)
+            if previous_journal is None:
+                raise ValueError("entry acknowledgement has no persisted submission")
+            # Only these two rows change. Avoid copying the entire trading state
+            # for every grid point; journal saves replace their stored copy.
+            previous_order = copy.deepcopy(self._data["orders"].get(local_id))
+            previous_output = dict(output)
+            previous_had_fills = journal.get("had_fills")
+
+            def rollback() -> None:
+                if previous_order is None:
+                    self._data["orders"].pop(local_id, None)
+                else:
+                    self._data["orders"][local_id] = previous_order
+                self._data[section][key] = previous_journal
+                output.clear()
+                output.update(previous_output)
+                if amendment:
+                    journal["had_fills"] = previous_had_fills
+
+            try:
+                self._batch_depth += 1
+                try:
+                    self.add_order(
+                        local_id, signal_id, journal["symbol"], "ENTRY",
+                        snapshot.get("id_string") or snapshot.get("id"),
+                        **{field: output.get(field) for field in (
+                            "step", "grid_index", "size", "price", "take_profit", "stop_loss",
+                        )},
+                    )
+                    valid = self.observe_entry_order(local_id, snapshot)
+                    if valid:
+                        output["phase"] = "acknowledged"
+                        if amendment:
+                            output["gate_order_id"] = str(snapshot.get("id_string") or snapshot["id"])
+                            journal["had_fills"] = bool(previous_had_fills or
+                                self._data["orders"][local_id]["filled_quantity"])
+                            self.save_entry_amendment(signal_id, journal)
+                        else:
+                            self.save_entry_submission(signal_id, journal)
+                finally:
+                    self._batch_depth -= 1
+                if valid:
+                    self._save()
+                    return True
+            except BaseException:
+                rollback()
+                raise
+            rollback()
+            return False
+
     def operation_completed(self, key: str) -> bool:
         with self._lock:
             return key in self._data['completed_operations']

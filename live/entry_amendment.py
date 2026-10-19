@@ -204,23 +204,12 @@ class EntryAmender:
                 or int(snapshot.get("size", 0)) != output["size"]
                 or Decimal(str(snapshot.get("price", "0"))) != Decimal(output["price"])):
             self.reject("amendment order lookup conflicts with stored submission")
-        self.state.add_order(
-            output["local_id"], journal["signal_id"], journal["symbol"], "ENTRY",
-            snapshot.get("id_string") or snapshot.get("id"),
-            step=output["step"], grid_index=output["grid_index"],
-            size=output["size"], price=output["price"],
-            take_profit=output.get("take_profit"), stop_loss=output.get("stop_loss"),
-        )
-        if not self.state.observe_entry_order(output["local_id"], snapshot):
+        if not self.state.acknowledge_entry_order(journal, output, snapshot, amendment=True):
             self.reject("amendment order acknowledgement has no reliable fill state")
         event('ORDER_ACKNOWLEDGED', signal_id=journal['signal_id'], operation_id=output['local_id'],
               order_id=snapshot.get('id_string') or snapshot.get('id'), step=output['step'],
               grid_index=output['grid_index'], size=output['size'], price=output['price'],
               status=snapshot.get('status'), remaining=snapshot.get('left'))
-        output["phase"] = "acknowledged"
-        output["gate_order_id"] = str(snapshot.get("id_string") or snapshot["id"])
-        journal["had_fills"] = journal["had_fills"] or bool(self.state.get_order(output["local_id"])["filled_quantity"])
-        self.state.save_entry_amendment(journal["signal_id"], journal)
 
     async def submit(self, journal: dict[str, Any], output: dict[str, Any]) -> None:
         if output["phase"] == "acknowledged":

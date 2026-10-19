@@ -20,17 +20,12 @@ class EntrySubmission:
                 or int(snapshot.get('size', 0)) != output['size']
                 or Decimal(str(snapshot.get('price', '0'))) != Decimal(output['price'])):
             raise ExecutionRejected('initial order lookup conflicts with persisted intent')
-        self.state.add_order(output['local_id'], journal['signal_id'], journal['symbol'], 'ENTRY',
-                             snapshot.get('id_string') or snapshot['id'],
-                             **{k: output[k] for k in ('step', 'grid_index', 'size', 'price', 'take_profit', 'stop_loss')})
-        if not self.state.observe_entry_order(output['local_id'], snapshot):
+        if not self.state.acknowledge_entry_order(journal, output, snapshot):
             raise ExecutionRejected('initial order acknowledgement has unknown fill state')
         event('ORDER_ACKNOWLEDGED', signal_id=journal['signal_id'], operation_id=output['local_id'],
               order_id=snapshot.get('id_string') or snapshot.get('id'), step=output['step'],
               grid_index=output['grid_index'], size=output['size'], price=output['price'],
               status=snapshot.get('status'), remaining=snapshot.get('left'))
-        output['phase'] = 'acknowledged'
-        self.save(journal)
 
     async def discover(self, journal):
         for output in journal['outputs']:
