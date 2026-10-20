@@ -85,22 +85,29 @@ class OKXClient:
                 data = json.loads(raw)
             except json.JSONDecodeError:
                 raise OKXError(response.status if response.status >= 400 else 502, 'BAD_RESPONSE', 'non-JSON response')
+            rows = data.get('data', [])
+            order_errors = [
+                {key: row[key] for key in ('instId', 'ordId', 'clOrdId', 'sCode', 'sMsg') if key in row}
+                for row in rows if isinstance(row, dict) and str(row.get('sCode', '0')) != '0'
+            ] if isinstance(rows, list) else []
             event('API_RESPONSE', method=method, path=path, status=response.status,
-                  error_code=data.get('code'), elapsed_ms=(time.monotonic()-started)*1000)
-            if response.status >= 400 or str(data.get('code')) != '0':
+                  error_code=data.get('code'), order_errors=order_errors,
+                  elapsed_ms=(time.monotonic()-started)*1000)
+            if response.status >= 400 or str(data.get('code')) != '0' or order_errors:
                 code = str(data.get('code', response.status))
+                detail = str(data.get('msg', 'request rejected'))
+                # Trade endpoints wrap per-order rejections in code=1/2.
+                # Preserve the actual sCode/sMsg instead of masking them with
+                # "All operations failed". Never override an HTTP failure.
+                if response.status < 400 and code in {'0', '1', '2'} and order_errors:
+                    code = str(order_errors[0]['sCode'])
+                    detail = str(order_errors[0].get('sMsg') or detail)
                 # 5xx/timeouts remain uncertain. Exchange business rejections are
                 # definitive unless explicitly transient/ambiguous.
                 status = response.status if response.status >= 400 else 408 if code == '50004' else 400
-                if code in {'51603', '51400'}:
+                if response.status < 400 and code in {'51603', '51400'}:
                     status = 404
-                raise OKXError(status, code, str(data.get('msg', 'request rejected')))
-            rows = data.get('data', [])
-            for row in rows:
-                if str(row.get('sCode', '0')) != '0':
-                    code = str(row['sCode'])
-                    status = 408 if code == '50004' else 404 if code in {'51603', '51400'} else 400
-                    raise OKXError(status, code, str(row.get('sMsg', 'order rejected')))
+                raise OKXError(status, code, detail)
             return rows
 
     async def validate_account(self):
@@ -239,8 +246,23 @@ class OKXClient:
 
     async def cancel_futures_order(self, order_id):
         order = await self.get_futures_order(order_id)
-        await self._request('POST', '/api/v5/trade/cancel-order',
-                            body={'instId': instrument(order['symbol']), 'ordId': order_id})
+        if order['status'] == 'finished':
+            return order
+        try:
+            await self._request('POST', '/api/v5/trade/cancel-order',
+                                body={'instId': instrument(order['symbol']), 'ordId': order_id})
+        except OKXError as cancel_error:
+            # A fill or another cancellation can finish the order between GET
+            # and POST. Only a confirmed terminal snapshot settles that race.
+            # Propagate lookup failures themselves: a timeout must not inherit
+            # a cancellation's 404 and be mistaken for confirmed absence.
+            order = await self.get_futures_order(order_id)
+            if order['status'] == 'finished':
+                return order
+            if cancel_error.status == 404:
+                raise OKXError(409, 'CANCEL_UNCONFIRMED',
+                               'cancellation rejected but order remains open') from cancel_error
+            raise
         # Cancellation ACK can precede the terminal order state.
         for _ in range(6):
             order = await self.get_futures_order(order_id)
