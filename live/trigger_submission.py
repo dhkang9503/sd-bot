@@ -1,6 +1,7 @@
 """Persist standalone TP/SL identities before POST and resolve lost responses."""
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from .exchange import ExchangeError
+from .logging_setup import event
 
 
 class TriggerSubmission:
@@ -12,6 +13,21 @@ class TriggerSubmission:
         if output['phase'] == 'submitting':
             snapshot = await self.gateway.find_price_order(output['symbol'], output['text'])
         else:
+            # Repair old, definitively rejected planned triggers too. Never
+            # change the persisted body of an uncertain ('submitting') POST.
+            spec = await self.gateway.get_contract(output['symbol'])
+            raw = Decimal(output['trigger_price'])
+            step = spec.price_step
+            if not raw.is_finite() or not step.is_finite() or step <= 0:
+                raise RuntimeError('invalid trigger price or tick size')
+            price = (raw / step).to_integral_value(rounding=ROUND_HALF_UP) * step
+            if price <= 0:
+                raise RuntimeError('invalid normalized trigger price')
+            if price != raw:
+                event('TRIGGER_PRICE_NORMALIZED', symbol=output['symbol'],
+                      signal_id=output['signal_id'], raw_price=str(raw),
+                      price=str(price), price_step=str(step))
+            output['trigger_price'] = str(price)
             output['phase'] = 'submitting'
             self.state.save_trigger_submission(key, output)
             try:
@@ -27,7 +43,9 @@ class TriggerSubmission:
                     self.state.save_trigger_submission(key, output)
                 raise
         self.state.add_order(output['text'][2:], output['signal_id'], output['symbol'], output['kind'],
-                             snapshot.get('id_string') or snapshot['id'])
+                             snapshot.get('id_string') or snapshot['id'],
+                             trigger_price=output['trigger_price'], position_size=output['position_size'],
+                             fraction=output['fraction'], rule=output['rule'])
         self.state.complete_operation('trigger:' + key)
         self.state.save_trigger_submission(key, None)
         return snapshot

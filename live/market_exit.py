@@ -24,6 +24,13 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 
+def is_half_breakeven(action: Action, following: tuple[Action, ...]) -> bool:
+    return (action.fraction == Decimal('0.5') and any(
+        item.type is ActionType.SET_STOP and item.price_mode is PriceMode.BREAKEVEN
+        and item.target == action.target and item.signal_id == action.signal_id
+        and item.symbols == action.symbols for item in following))
+
+
 class MarketExiter:
     def __init__(self, executor: ActionExecutor):
         self.executor = executor
@@ -42,6 +49,7 @@ class MarketExiter:
         if fingerprint in pending:
             return fingerprint, pending[fingerprint], False
         targets = []
+        half_breakeven = is_half_breakeven(action, following)
         for symbol in symbols:
             active = self.state.active_signal_for_symbol(symbol)
             referenced = self.state.get_signal(action.signal_id) if action.signal_id is not None else None
@@ -72,6 +80,46 @@ class MarketExiter:
                             "signal_ids": list(signals), "can_close": can_close,
                             "initial_size": None, "remaining": None, "direction": None,
                             "pending_market": None, "attempts": 0, "done": False})
+            owner = referenced if action.signal_id is not None else active
+            if half_breakeven and can_close and owner is not None:
+                # Bind implicit BTC/all-active instructions to the same entry
+                # identity as an explicit reply. A new message is not a new exit.
+                targets[-1].update(signal_id=owner['signal_id'],
+                                   signal_ids=[owner['signal_id']],
+                                   half_breakeven_signal_id=owner['signal_id'])
+        if half_breakeven:
+            owners = {(t['symbol'], t['half_breakeven_signal_id']) for t in targets
+                      if 'half_breakeven_signal_id' in t}
+            # Reuse the original write-ahead journal, including its fixed
+            # remaining quantity and uncertain order identity, before consulting
+            # PARTIAL/completion flags. This also recognizes pre-fix journals.
+            for key, prior in pending.items():
+                if Decimal(prior['fraction']) != Decimal('0.5') or not any(
+                    r['type'] == ActionType.SET_STOP.value
+                    and r.get('price_mode') == PriceMode.BREAKEVEN.value
+                    for r in prior['followups']
+                ):
+                    continue
+                prior_owners = {(t['symbol'], sid) for t in prior['targets']
+                                for sid in t['signal_ids'] if t['can_close'] or t.get('duplicate')}
+                if owners and owners == prior_owners:
+                    for target in prior['targets']:
+                        if len(target['signal_ids']) == 1:
+                            target['half_breakeven_signal_id'] = target['signal_ids'][0]
+                    self.save(prior)
+                    event('HALF_BREAKEVEN_RESUMED', message_id=action.source_message_id,
+                          original_message_id=prior['message_id'], targets=sorted(owners))
+                    return key, prior, True
+            for target in targets:
+                owner_id = target.get('half_breakeven_signal_id')
+                owner = self.state.get_signal(owner_id) if owner_id is not None else None
+                if owner and (owner.get('half_breakeven_closed') or owner['status'] == 'PARTIAL'):
+                    # Existing PARTIAL plans may predate the completion marker.
+                    # Adopt them without guessing/repeating their past reduction.
+                    self.state.patch_signal(owner_id, half_breakeven_closed=True)
+                    target.update(done=True, can_close=False, duplicate=True)
+                    event('HALF_BREAKEVEN_DUPLICATE', message_id=action.source_message_id,
+                          signal_id=owner_id, symbol=target['symbol'])
         # A new full exit can escalate an interrupted partial exit immediately.
         # Another partial instruction must not compound an unfinished reduction.
         for key, prior in pending.items():
@@ -253,7 +301,12 @@ class MarketExiter:
                 if status == "CLOSED":
                     for signal_id in target["signal_ids"]:
                         self.state.set_signal_status(signal_id, "CLOSED")
-                target["done"] = True
+                if target.get('half_breakeven_signal_id') is not None:
+                    # Save the reduction separately from the following stop.
+                    # A rejected stop must never authorize another halving.
+                    self.state.patch_signal(target['half_breakeven_signal_id'],
+                                            half_breakeven_closed=True)
+                target.update(done=True, final_size=str(size))
                 self.save(journal)
                 LOGGER.info("exit completed message=%s symbol=%s position_size=%s remaining=%s market_requests=%s elapsed_ms=%.1f",
                             journal["message_id"], target["symbol"], size, target["remaining"], target["attempts"],
@@ -263,6 +316,8 @@ class MarketExiter:
                 LOGGER.exception("market exit remains pending symbol=%s", target["symbol"])
         if any(not target["done"] for target in journal["targets"]):
             self.reject("market exit is pending; " + str(errors[-1] if errors else "incomplete cleanup"))
+        if Decimal(journal['fraction']) >= 1:
+            self.retire_partial_journals(journal)
         if recovering:
             scope = job_context.set(journal.get('job_id'))
             try:
@@ -291,3 +346,23 @@ class MarketExiter:
         if journal["cancelled"]:
             detail += f"; cancelled {journal['cancelled']} orders"
         return detail
+
+    def retire_partial_journals(self, completed: dict[str, Any]) -> None:
+        """A confirmed flat/full exit supersedes failed protection followups.
+
+        Never discard an uncertain market POST or another entry's journal.
+        The full exit has already verified position, owned orders and intents.
+        """
+        closed = {(t['symbol'], sid) for t in completed['targets']
+                  if t['done'] and t['can_close'] and t['remaining'] == '0'
+                  and Decimal(t.get('final_size', 'NaN')) == 0
+                  for sid in t['signal_ids']}
+        for key, prior in self.state.market_exits().items():
+            if key == completed['fingerprint'] or prior['started_at'] > completed['started_at']:
+                continue
+            owners = {(t['symbol'], sid) for t in prior['targets'] for sid in t['signal_ids']}
+            if (owners and owners <= closed and all(t['done'] and not t['pending_market']
+                    and not t.get('superseded_markets') for t in prior['targets'])):
+                self.state.save_market_exit(key, None)
+                event('EXIT_JOURNAL_SUPERSEDED', message_id=prior['message_id'],
+                      superseded_by=completed['message_id'])

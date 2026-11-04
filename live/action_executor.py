@@ -221,6 +221,8 @@ class ActionExecutor:
             return
         async with self._lock:
             for fingerprint, journal in self.state.market_exits().items():
+                if fingerprint not in self.state.market_exits():
+                    continue
                 try:
                     await MarketExiter(self).run(fingerprint, journal, recovering=True)
                 except Exception:
@@ -536,6 +538,8 @@ class ActionExecutor:
         exiter = MarketExiter(self)
         fingerprint, journal, recovering = await exiter.prepare(action, symbols, following_actions)
         detail = await exiter.run(fingerprint, journal, recovering=recovering)
+        if journal['targets'] and all(t.get('duplicate') for t in journal['targets']):
+            return ExecutionResult(action.type, 'duplicate', 'half/breakeven already reduced this entry')
         status = 'executed' if journal['cancelled'] or any(t['can_close'] for t in journal['targets']) else 'ignored'
         return ExecutionResult(action.type, status, detail)
 
@@ -582,6 +586,15 @@ class ActionExecutor:
                 else action.price
             )
             assert trigger_price is not None
+            spec = await self.gateway.get_contract(symbol)
+            if not trigger_price.is_finite() or not spec.price_step.is_finite() or spec.price_step <= 0:
+                raise ExecutionRejected(f"invalid {kind} price/tick for {symbol}")
+            raw_trigger_price = trigger_price
+            trigger_price = _round_price(trigger_price, spec.price_step)
+            if trigger_price != raw_trigger_price:
+                event('TRIGGER_PRICE_NORMALIZED', symbol=symbol, message_id=action.source_message_id,
+                      raw_price=str(raw_trigger_price), price=str(trigger_price),
+                      price_step=str(spec.price_step))
             if trigger_price <= 0:
                 raise ExecutionRejected(f"invalid {kind} trigger price for {symbol}")
             mark_price = _decimal_field(position, "mark_price")
@@ -589,11 +602,38 @@ class ActionExecutor:
                 raise ExecutionRejected(f"missing mark price for {symbol}")
             rule = 1 if trigger_price >= mark_price else 2
 
+            active = self.state.active_signal_for_symbol(symbol)
+            signal_id = action.signal_id or (active['signal_id'] if active else None)
+            if action.price_mode is PriceMode.BREAKEVEN:
+                # A repeat message can repair the first stop, but must discover
+                # an uncertain submission before creating another identity.
+                for old_key, old in self.state.trigger_submissions().items():
+                    if (old['symbol'] == symbol and old['signal_id'] == signal_id
+                            and old['kind'] == kind
+                            and _round_price(Decimal(old['trigger_price']), spec.price_step) == trigger_price):
+                        if old['phase'] == 'planned':
+                            old.update(position_size=str(size), trigger_price=str(trigger_price), rule=rule)
+                        await TriggerSubmission(self).resume(old_key, old)
+                        placed += 1
+                        break
+                else:
+                    old = None
+                if old is not None:
+                    continue
+                matching = [o for o in self.state.open_orders(
+                    signal_id=signal_id, symbols=(symbol,), kinds=(kind,))
+                    if o.get('trigger_price') == str(trigger_price)
+                    and Decimal(o.get('position_size', '0')) == size
+                    and o.get('rule') == rule and o.get('fraction') == '1']
+                if matching:
+                    event('BREAKEVEN_STOP_UNCHANGED', signal_id=signal_id, symbol=symbol,
+                          message_id=action.source_message_id, price=str(trigger_price))
+                    placed += 1
+                    continue
+
             await self._cancel_stored_orders(
                 signal_id=action.signal_id, symbols=(symbol,), kinds=(kind,)
             )
-            active = self.state.active_signal_for_symbol(symbol)
-            signal_id = action.signal_id or (active["signal_id"] if active else None)
             if pending is None:
                 # Deterministic identity scoped to the requested trigger body.
                 pending = {'symbol': symbol, 'signal_id': signal_id,
