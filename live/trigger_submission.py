@@ -27,6 +27,9 @@ class TriggerSubmission:
                 event('TRIGGER_PRICE_NORMALIZED', symbol=output['symbol'],
                       signal_id=output['signal_id'], raw_price=str(raw),
                       price=str(price), price_step=str(step))
+            if output.get('replace_existing'):
+                await self.executor._cancel_stored_orders(signal_id=output['signal_id'],
+                    symbols=(output['symbol'],), kinds=(output['kind'],))
             output['trigger_price'] = str(price)
             output['phase'] = 'submitting'
             self.state.save_trigger_submission(key, output)
@@ -45,7 +48,13 @@ class TriggerSubmission:
         self.state.add_order(output['text'][2:], output['signal_id'], output['symbol'], output['kind'],
                              snapshot.get('id_string') or snapshot['id'],
                              trigger_price=output['trigger_price'], position_size=output['position_size'],
-                             fraction=output['fraction'], rule=output['rule'])
+                             fraction=output['fraction'], rule=output['rule'],
+                             close_position=output['kind'] == 'STOP' and Decimal(output['fraction']) >= 1)
+        if output.get('entry_field'):
+            self.state.patch_signal(output['signal_id'], **{output['entry_field']: output['entry_value']})
+            event('ENTRY_PROTECTION_APPLIED', signal_id=output['signal_id'], symbol=output['symbol'],
+                  kind=output['kind'], price=output['trigger_price'],
+                  order_id=snapshot.get('id_string') or snapshot['id'])
         self.state.complete_operation('trigger:' + key)
         self.state.save_trigger_submission(key, None)
         return snapshot

@@ -277,7 +277,18 @@ class GateIOClient:
         )
         if not isinstance(data, list):
             raise RuntimeError("Gate open price orders response is not a list")
-        return [dict(order) for order in data]
+        result = []
+        for order in data:
+            row = dict(order)
+            initial, trigger = row.get('initial', {}), row.get('trigger', {})
+            direction = 1 if 'long' in row.get('order_type', '') else -1 if 'short' in row.get('order_type', '') else 0
+            if direction and trigger.get('price') is not None:
+                row.update(trigger_price=str(trigger['price']), position_direction=direction,
+                    trigger_kind='STOP' if trigger.get('rule') == (2 if direction > 0 else 1) else 'TP',
+                    close_position=bool(initial.get('close') or initial.get('is_close')
+                                        or initial.get('size') in (0, '0')))
+            result.append(row)
+        return result
 
     async def create_futures_order(
         self,
@@ -395,3 +406,4 @@ class GateIOClient:
             f"/futures/{self.settle}/price_orders/{order_id}",
             private=True,
         )
+

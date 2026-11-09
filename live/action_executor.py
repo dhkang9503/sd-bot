@@ -239,6 +239,74 @@ class ActionExecutor:
                 except Exception:
                     LOGGER.exception("entry amendment recovery requires review signal=%s", signal_id)
 
+    async def resume_entry_protections(self) -> None:
+        """Resume only persisted new protection intents, never replay old picks."""
+        if not self.config.live_trading:
+            return
+        async with self._lock:
+            for key, pending in self.state.trigger_submissions().items():
+                if not pending.get('entry_field') or key not in self.state.trigger_submissions():
+                    continue
+                try:
+                    await self._resume_entry_protection(key, pending)
+                except Exception:
+                    # Keep the journal and allow queued market exits to run.
+                    LOGGER.exception('entry protection recovery requires review signal=%s', pending['signal_id'])
+
+    async def _resume_entry_protection(self, key: str, pending: dict[str, Any]) -> None:
+        owner = self.state.get_signal(pending['signal_id'])
+        active = self.state.active_signal_for_symbol(pending['symbol'])
+        position = await self.gateway.get_position(pending['symbol'])
+        size = _decimal_field(position, 'size')
+        if (not owner or owner['status'] not in {'ACTIVE', 'PARTIAL'} or size == 0
+                or (active and active['signal_id'] != pending['signal_id'])):
+            await TriggerSubmission(self).abandon(pending['signal_id'], pending['symbol'])
+            await self._cancel_stored_orders(signal_id=pending['signal_id'],
+                symbols=(pending['symbol'],), kinds=(pending['kind'],))
+            event('ENTRY_PROTECTION_ABANDONED', signal_id=pending['signal_id'], symbol=pending['symbol'])
+            return
+        if size * (1 if owner['side'] == 'LONG' else -1) < 0:
+            raise ExecutionRejected('entry protection recovery position direction mismatch')
+        if pending['phase'] == 'planned':
+            pending['position_size'] = str(size)
+            if pending['kind'] == 'STOP':
+                spec = await self.gateway.get_contract(pending['symbol'])
+                price = _round_price(Decimal(pending['trigger_price']), spec.price_step)
+                mark = _decimal_field(position, 'mark_price')
+                if mark <= 0 or (size > 0 and price >= mark) or (size < 0 and price <= mark):
+                    raise ExecutionRejected('entry stop price already crossed; existing protection retained')
+        await TriggerSubmission(self).resume(key, pending)
+
+    async def _sync_entry_protection(self, action: Action, previous: dict[str, Any]) -> bool:
+        """An entry revision's stop is independent of frozen/changed entry legs."""
+        if (previous['symbol'] != action.symbols[0] or previous['side'] != action.side.value
+                or previous['leverage'] != action.leverage):
+            raise ExecutionRejected('cannot amend entry symbol, direction or leverage')
+        changes = [(field, value, kind) for field, value, kind in (
+            ('stop_loss', action.stop_loss, ActionType.SET_STOP),
+            ('take_profit', action.take_profit, ActionType.SET_TAKE_PROFIT),
+        ) if value is not None and previous.get(field) != str(value)]
+        if not changes:
+            return False
+        position = await self.gateway.get_position(previous['symbol'])
+        size = _decimal_field(position, 'size')
+        if size == 0:
+            return False  # Keep attached protection for wholly unfilled plans.
+        if size * (1 if previous['side'] == 'LONG' else -1) < 0:
+            raise ExecutionRejected('entry protection position direction mismatch')
+        changed = False
+        for field, value, kind in changes:
+            result = await self._execute_locked(Action(
+                type=kind, source_message_id=action.source_message_id,
+                target=TargetKind.SIGNAL, signal_id=action.signal_id, symbols=action.symbols,
+                price=value, price_mode=PriceMode.FIXED, fraction=Decimal('1'),
+                reason='ENTRY_PROTECTION_' + field.upper(),
+            ))
+            if result.status not in {'executed', 'duplicate'}:
+                raise ExecutionRejected('entry protection not confirmed: ' + result.detail)
+            changed = True
+        return changed
+
     async def _reconcile_exchange_state(self) -> None:
         async def load_symbol(
             symbol: str,
@@ -359,11 +427,16 @@ class ActionExecutor:
                for journal in self.state.market_exits().values() for target in journal["targets"]):
             raise ExecutionRejected("market exit is pending; finish it before entering again")
         if previous and not restore_entry and (
-            previous.get("entry_edit_disabled")
-            or (previous.get("account_total_at_entry") is not None
+            (previous.get("account_total_at_entry") is not None
                 and previous["status"] in {"CLOSED", "CANCELLED"})
         ):
             raise ExecutionRejected("entry plan was cancelled by an exit or already terminated")
+        if previous and previous.get('entry_edit_disabled') and not restore_entry:
+            if self.config.live_trading and previous['status'] in {'ACTIVE', 'PARTIAL'}:
+                if await self._sync_entry_protection(action, previous):
+                    self.state.patch_signal(action.signal_id, last_entry_revision_hash=plan_hash)
+                    return ExecutionResult(action.type, 'executed', 'protection updated; entry edits remain disabled')
+            raise ExecutionRejected('entry plan was cancelled by an exit or already terminated')
         submissions = self.state.entry_submissions()
         if str(action.signal_id) in submissions:
             if submissions[str(action.signal_id)]['revision_hash'] != plan_hash:
@@ -384,6 +457,7 @@ class ActionExecutor:
         if (self.config.live_trading and previous and previous["status"] in {"ACTIVE", "PARTIAL"}
                 and not previous.get("entry_edit_disabled")
                 and previous.get("account_total_at_entry") is not None):
+            await self._sync_entry_protection(action, previous)
             detail = await EntryAmender(self).amend(action, plan_hash)
             return ExecutionResult(action.type, "executed", detail)
         if pending:
@@ -576,10 +650,6 @@ class ActionExecutor:
                 if pending:
                     self.state.save_trigger_submission(key, None)
                 continue
-            if pending:
-                await TriggerSubmission(self).resume(key, pending)
-                placed += 1
-                continue
             trigger_price = (
                 _decimal_field(position, "entry_price")
                 if action.price_mode is PriceMode.BREAKEVEN
@@ -604,42 +674,72 @@ class ActionExecutor:
 
             active = self.state.active_signal_for_symbol(symbol)
             signal_id = action.signal_id or (active['signal_id'] if active else None)
-            if action.price_mode is PriceMode.BREAKEVEN:
+            entry_field = (action.reason.removeprefix('ENTRY_PROTECTION_').lower()
+                           if action.reason and action.reason.startswith('ENTRY_PROTECTION_') else None)
+            if entry_field and kind == 'STOP':
+                if (size > 0 and trigger_price >= mark_price) or (size < 0 and trigger_price <= mark_price):
+                    raise ExecutionRejected('entry stop price already crossed; existing protection retained')
+            if entry_field or action.price_mode is PriceMode.BREAKEVEN:
                 # A repeat message can repair the first stop, but must discover
                 # an uncertain submission before creating another identity.
                 for old_key, old in self.state.trigger_submissions().items():
                     if (old['symbol'] == symbol and old['signal_id'] == signal_id
-                            and old['kind'] == kind
-                            and _round_price(Decimal(old['trigger_price']), spec.price_step) == trigger_price):
+                            and old['kind'] == kind):
+                        same_price = _round_price(Decimal(old['trigger_price']), spec.price_step) == trigger_price
+                        if old['phase'] == 'planned' and not same_price:
+                            self.state.save_trigger_submission(old_key, None)
+                            event('PROTECTION_INTENT_SUPERSEDED', signal_id=signal_id, symbol=symbol)
+                            continue
                         if old['phase'] == 'planned':
                             old.update(position_size=str(size), trigger_price=str(trigger_price), rule=rule)
                         await TriggerSubmission(self).resume(old_key, old)
-                        placed += 1
+                        if same_price:
+                            placed += 1
                         break
                 else:
                     old = None
-                if old is not None:
+                if old is not None and same_price:
+                    if entry_field:
+                        self.state.patch_signal(signal_id, **{entry_field: str(action.price)})
                     continue
                 matching = [o for o in self.state.open_orders(
                     signal_id=signal_id, symbols=(symbol,), kinds=(kind,))
-                    if o.get('trigger_price') == str(trigger_price)
-                    and Decimal(o.get('position_size', '0')) == size
+                    if o.get('trigger_price') is not None and Decimal(o['trigger_price']) == trigger_price
+                    and (o.get('close_position') or Decimal(o.get('position_size', '0')) == size)
                     and o.get('rule') == rule and o.get('fraction') == '1']
                 if matching:
-                    event('BREAKEVEN_STOP_UNCHANGED', signal_id=signal_id, symbol=symbol,
+                    event('ENTRY_PROTECTION_UNCHANGED' if entry_field else 'BREAKEVEN_STOP_UNCHANGED',
+                          signal_id=signal_id, symbol=symbol,
                           message_id=action.source_message_id, price=str(trigger_price))
                     placed += 1
+                    if entry_field:
+                        self.state.patch_signal(signal_id, **{entry_field: str(action.price)})
                     continue
-
-            await self._cancel_stored_orders(
-                signal_id=action.signal_id, symbols=(symbol,), kinds=(kind,)
-            )
+            if entry_field and kind == 'STOP':
+                owned = {o['gate_order_id'] for o in self.state.open_orders(symbols=(symbol,), kinds=('STOP', 'TP'))}
+                external = [o for o in await self.gateway.get_open_price_orders(symbol)
+                            if str(o.get('id_string') or o.get('id')) not in owned
+                            and o.get('trigger_kind') == 'STOP' and o.get('close_position')
+                            and o.get('position_direction') == (1 if size > 0 else -1)]
+                if external:
+                    if not any(Decimal(o['trigger_price']) == trigger_price for o in external):
+                        raise ExecutionRejected('manual position stop conflicts with entry stop update; manual order retained')
+                    self.state.patch_signal(signal_id, **{entry_field: str(action.price)})
+                    event('ENTRY_PROTECTION_MANUAL_MATCH', signal_id=signal_id, symbol=symbol, price=str(trigger_price))
+                    placed += 1
+                    continue
+            if pending:
+                await TriggerSubmission(self).resume(key, pending)
+                placed += 1
+                continue
             if pending is None:
                 # Deterministic identity scoped to the requested trigger body.
                 pending = {'symbol': symbol, 'signal_id': signal_id,
                     'position_size': str(size), 'trigger_price': str(trigger_price),
                     'fraction': str(action.fraction or Decimal('1')), 'rule': rule, 'kind': kind,
-                    'text': 't-sdt' + key[:23], 'phase': 'planned'}
+                    'text': 't-sdt' + key[:23], 'phase': 'planned', 'replace_existing': True}
+                if entry_field:
+                    pending.update(entry_field=entry_field, entry_value=str(action.price))
                 self.state.save_trigger_submission(key, pending)
             await TriggerSubmission(self).resume(key, pending)
             placed += 1

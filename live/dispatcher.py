@@ -164,6 +164,20 @@ class ActionDispatcher:
         return self.db.execute("SELECT * FROM jobs WHERE exchange=? AND status IN ('pending','running') AND mode=? "
                                'ORDER BY priority,seq LIMIT 1', (name,self.mode(name))).fetchone()
 
+    def invalidate_entry_revisions(self, name, row, actions):
+        signals = {a.signal_id for a in actions if a.type is ActionType.UPSERT_ENTRY_PLAN}
+        if not signals:
+            return
+        prior = self.db.execute("SELECT id,actions FROM jobs WHERE exchange=? AND seq<? "
+            "AND status IN ('pending','failed') AND mode=?", (name, row['seq'], self.mode(name))).fetchall()
+        with self.db:
+            for item in prior:
+                old = tuple(decode_action(a) for a in json.loads(item['actions']))
+                if old and all(a.type is ActionType.UPSERT_ENTRY_PLAN and a.signal_id in signals for a in old):
+                    self.db.execute("UPDATE jobs SET status='superseded',error='newer entry revision completed',updated=? WHERE id=?",
+                                    (time.time(), item['id']))
+                    event('ENTRY_REVISION_SUPERSEDED', superseded_job=item['id'])
+
     async def worker(self, name):
         token = exchange_context.set(name)
         executor = self.executors[name]
@@ -213,6 +227,7 @@ class ActionDispatcher:
                         if progress == len(actions):
                             break
                     status, error = 'done', None
+                    self.invalidate_entry_revisions(name, row, actions)
                     if any(r.action_type is ActionType.CLOSE_MARKET and r.status == 'executed' for r in results):
                         self.invalidate_older(name, row, actions)
                     event('JOB_COMPLETED' , results=[f'{r.action_type.value}:{r.status}' for r in results])
@@ -246,3 +261,4 @@ class ActionDispatcher:
             await asyncio.gather(*self.tasks.values(), return_exceptions=True)
         self.db.close()
         self._instance_lock.close()
+

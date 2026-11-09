@@ -38,6 +38,7 @@ async def recover_exchanges(settings, dispatcher, runner):
             account = await gateway.get_account()
             event('ACCOUNT_SNAPSHOT', account=account)
         await executor.resume_market_exits()
+        await executor.resume_entry_protections()
         await executor.resume_entry_submissions()
         await executor.resume_entry_amendments()
         if body is None:
@@ -74,3 +75,4 @@ async def heartbeat(dispatcher, runner):
                   worker_alive=worker is not None and not worker.done(), active_job=dispatcher.current.get(name),
                   last_completed=dispatcher.last_completed.get(name), last_received=getattr(runner, 'last_received', None))
         await asyncio.sleep(30)
+

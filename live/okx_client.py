@@ -280,7 +280,12 @@ class OKXClient:
                 if after:
                     params['after'] = after
                 rows = await self._request('GET', '/api/v5/trade/orders-algo-pending', params=params)
-                results.extend(dict(id=r['algoId'], instId=r['instId'], client_id=r.get('algoClOrdId','')) for r in rows)
+                results.extend(dict(id=r['algoId'], instId=r['instId'], client_id=r.get('algoClOrdId',''),
+                    trigger_kind='STOP' if r.get('slTriggerPx') else 'TP',
+                    trigger_price=r.get('slTriggerPx') or r.get('tpTriggerPx'),
+                    close_position=r.get('closeFraction') == '1',
+                    position_direction=1 if r.get('side') == 'sell' else -1 if r.get('side') == 'buy' else 0)
+                    for r in rows)
                 if len(rows) < 100:
                     break
                 after = rows[-1]['algoId']
@@ -303,6 +308,11 @@ class OKXClient:
         # insufficient if the mark crosses a requested trigger during the call.
         kind = ('tp' if trigger_kind == 'TP' else 'sl') if trigger_kind else (
             'tp' if (position_size > 0 and rule == 1) or (position_size < 0 and rule == 2) else 'sl')
+        if kind == 'sl' and fraction >= 1:
+            # Native position-close stop covers fills occurring after placement.
+            # OKX requires either sz or closeFraction, never both.
+            body.pop('sz')
+            body['closeFraction'] = '1'
         body.pop('triggerPx')
         body.update({kind+'TriggerPx': str(trigger_price), kind+'OrdPx': '-1', kind+'TriggerPxType': 'mark'})
         rows = await self._request('POST', '/api/v5/trade/order-algo', body=body)
@@ -335,3 +345,4 @@ class OKXClient:
         for order in await self.get_open_price_orders(symbol):
             if order.get('client_id') in owners:
                 await self.cancel_price_order(order['id'])
+
