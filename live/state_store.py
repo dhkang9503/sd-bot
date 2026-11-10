@@ -30,6 +30,7 @@ def _empty_state() -> dict[str, Any]:
         "entry_submissions": {},
         "trigger_submissions": {},
         "market_exits": {},
+        "profit_transfers": {},
     }
 
 
@@ -62,7 +63,8 @@ class StateStore:
         data.setdefault("entry_submissions", {})
         data.setdefault("trigger_submissions", {})
         data.setdefault("market_exits", {})
-        for key in ("events", "signals", "orders", "positions", "action_dedup", "completed_operations", "entry_amendments", "entry_submissions", "trigger_submissions", "market_exits"):
+        data.setdefault("profit_transfers", {})
+        for key in ("events", "signals", "orders", "positions", "action_dedup", "completed_operations", "entry_amendments", "entry_submissions", "trigger_submissions", "market_exits", "profit_transfers"):
             if not isinstance(data.get(key), dict):
                 raise RuntimeError(f"invalid trading state section: {key}")
         return data
@@ -219,6 +221,9 @@ class StateStore:
             for order in self._data["orders"].values():
                 if order["signal_id"] == fallback_id:
                     order["signal_id"] = channel_id
+            for record in self._data['profit_transfers'].get('records', {}).values():
+                if record['signal_id'] == fallback_id:
+                    record['signal_id'] = channel_id
             self._save()
 
     def upsert_signal(
@@ -399,7 +404,8 @@ class StateStore:
             signal.update(changes, updated_at=time.time())
             self._save()
 
-    def begin_entry(self, action: Action, plan_hash: str, journal: dict[str, Any], **fields) -> None:
+    def begin_entry(self, action: Action, plan_hash: str, journal: dict[str, Any],
+                    *, profit_record: dict[str, Any] | None = None, **fields) -> None:
         # Signal identity and first-order intents become durable together.
         with self._lock:
             before = copy.deepcopy(self._data)
@@ -407,12 +413,36 @@ class StateStore:
             try:
                 self.upsert_signal(action, plan_hash, **fields)
                 self.save_entry_submission(action.signal_id, journal)
+                if profit_record is not None:
+                    ledger = self._data['profit_transfers']
+                    ledger.setdefault('cumulative_pnl', '0')
+                    ledger.setdefault('high_water', '0')
+                    ledger.setdefault('carry', '0')
+                    ledger.setdefault('records', {})[profit_record['id']] = copy.deepcopy(profit_record)
             except Exception:
                 self._data = before
                 raise
             finally:
                 self._batch_depth -= 1
-            self._save()
+            try:
+                self._save()
+            except BaseException:
+                self._data = before
+                raise
+
+    def profit_transfers(self) -> dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy(self._data['profit_transfers'])
+
+    def save_profit_transfers(self, ledger: dict[str, Any]) -> None:
+        with self._lock:
+            previous = self._data['profit_transfers']
+            self._data['profit_transfers'] = copy.deepcopy(ledger)
+            try:
+                self._save()
+            except BaseException:
+                self._data['profit_transfers'] = previous
+                raise
 
     def acknowledge_entry_order(
         self, journal: dict[str, Any], output: dict[str, Any],
@@ -673,3 +703,4 @@ def action_json(action: Action) -> str:
         return value.value if hasattr(value, "value") else str(value)
 
     return json.dumps(asdict(action), default=default, sort_keys=True, ensure_ascii=False)
+

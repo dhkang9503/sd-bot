@@ -153,6 +153,58 @@ class OKXClient:
                 'available': detail.get('availEq') or detail.get('availBal') or '0',
                 'unrealised_pnl': detail.get('upl') or '0'}
 
+    async def get_closed_positions(self, symbol, since):
+        rows, after, seen = [], None, set()
+        lower = int(since * 1000) - 1000
+        while True:
+            params = {'instType': 'SWAP', 'instId': instrument(symbol),
+                      'mgnMode': 'cross', 'limit': '100'}
+            if after is not None:
+                params['after'] = after
+            page = await self._request('GET', '/api/v5/account/positions-history', params=params)
+            for row in page:
+                if row['instId'] != instrument(symbol) or row['mgnMode'] != 'cross':
+                    raise RuntimeError('OKX position history instrument/margin mismatch')
+                rows.append({'key': f"{row['posId']}:{row['cTime']}:{row['direction']}",
+                    'symbol': symbol, 'side': row['direction'].upper(),
+                    'opened_at': str(Decimal(row['cTime']) / 1000),
+                    'closed_at': str(Decimal(row['uTime']) / 1000),
+                    'net_pnl': row['realizedPnl'],
+                    'closed_quantity': str(abs(await self.units(symbol, row['closeTotalPos']))),
+                    'fully_closed': str(row['type']) in {'2', '3', '6'}})
+            if len(page) < 100 or int(page[-1]['uTime']) < lower:
+                return rows
+            after = page[-1]['uTime']
+            if after in seen:
+                raise RuntimeError('OKX position history pagination did not advance')
+            seen.add(after)
+
+    async def transfer_profit(self, amount, client_id):
+        if not self.live_trading:
+            raise RuntimeError('OKX profit transfer blocked in dry-run')
+        if not Decimal(amount).is_finite() or Decimal(amount) <= 0:
+            raise ValueError('profit transfer amount must be positive')
+        rows = await self._request('POST', '/api/v5/asset/transfer', body={
+            'ccy': 'USDT', 'amt': amount, 'from': '18', 'to': '6', 'type': '0',
+            'clientId': client_id})
+        if not rows or not rows[0].get('transId'):
+            raise RuntimeError('OKX transfer accepted without ID; discover using clientId')
+        return str(rows[0]['transId'])
+
+    async def get_profit_transfer(self, transfer_id, client_id):
+        params = {'type': '0'}
+        params['transId' if transfer_id else 'clientId'] = transfer_id or client_id
+        rows = await self._request('GET', '/api/v5/asset/transfer-state', params=params)
+        if not rows:
+            return None
+        row = rows[0]
+        if (transfer_id and str(row['transId']) != str(transfer_id)
+                or row.get('clientId') and row['clientId'] != client_id):
+            raise RuntimeError('OKX profit transfer identity mismatch')
+        return {'id': str(row['transId']), 'state': row['state'], 'currency': row['ccy'],
+                'amount': row['amt'], 'correct_route': row['from'] == '18' and row['to'] == '6'
+                    and row.get('type', '0') == '0' and not row.get('subAcct')}
+
     async def set_leverage(self, symbol, leverage, margin_mode='cross'):
         if margin_mode != 'cross':
             raise ValueError('OKX requires cross margin')

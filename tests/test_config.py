@@ -44,3 +44,18 @@ class ConfigTests(unittest.TestCase):
     def test_at_least_one_exchange_enabled(self):
         with self.assertRaises(ValueError):
             self.settings(GATE_ENABLED='false')
+
+    def test_profit_transfer_defaults_opt_in_and_ratio_validation(self):
+        s = self.settings()
+        self.assertFalse(s.gate_profit_transfer_enabled)
+        self.assertFalse(s.okx_profit_transfer_enabled)
+        self.assertEqual(Decimal('50'), s.profit_transfer_pct)
+        s = self.settings(GATE_PROFIT_TRANSFER_ENABLED='true', OKX_PROFIT_TRANSFER_ENABLED='true',
+                          PROFIT_TRANSFER_PCT='40')
+        self.assertTrue(s.gate_profit_transfer_enabled)
+        self.assertTrue(s.okx_profit_transfer_enabled)
+        self.assertEqual(Decimal('40'), s.profit_transfer_pct)
+        for value in ('0', '-1', '100.1', 'NaN', 'Infinity', 'invalid'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.settings(PROFIT_TRANSFER_PCT=value)
+

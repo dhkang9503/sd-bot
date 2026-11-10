@@ -109,10 +109,20 @@ def collect(args):
                    if (args.signal_id is None and s['status'] in {'ACTIVE','PARTIAL'}) or s['signal_id'] == args.signal_id]
         ids = {s['signal_id'] for s in signals}
         orders = [o for o in data.get('orders',{}).values() if o.get('signal_id') in ids]
+        profit = data.get('profit_transfers',{})
+        records = sorted(profit.get('records',{}).values(), key=lambda r: r.get('started_at',0))
+        if args.signal_id is not None:
+            records = [r for r in records if r['signal_id'] == args.signal_id]
+        else:
+            terminal = {'confirmed','no_transfer','unfilled'}
+            records = ([r for r in records if r['phase'] not in terminal]
+                       + [r for r in records if r['phase'] in terminal][-20:])
+        profit = {**profit, 'records': {r['id']:r for r in records}}
         emit('state', exchange=name, signals=signals,
              order_count=len(orders), open_orders=[o for o in orders if o.get('status') == 'OPEN'],
              entry_submissions=data.get('entry_submissions',{}),
-             amendments=data.get('entry_amendments',{}), market_exits=data.get('market_exits',{}))
+             amendments=data.get('entry_amendments',{}), market_exits=data.get('market_exits',{}),
+             profit_transfers=profit)
     path = safe_path(env.get('EXECUTION_QUEUE_FILE'), 'live/execution_queue.sqlite3')
     if path.exists():
         db = sqlite3.connect('file:' + quote(str(path), safe='/') + '?mode=ro', uri=True)
@@ -144,3 +154,4 @@ if __name__ == '__main__':
     if not 1 <= args.max_lines <= 20000 or not 1 <= args.minutes <= 10080:
         raise ValueError('diagnostic range exceeds bounded limits')
     collect(args)
+

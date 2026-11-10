@@ -14,6 +14,7 @@ from .action_executor import ExecutionResult
 from .state_store import action_json
 from .trading_message_parser import Action, ActionType, EntryLeg, Side, TargetKind, PriceMode
 from .logging_setup import event, exchange_context, job_context
+from .profit_transfer import ProfitSettlementPending
 
 
 class EntryInterrupted(RuntimeError):
@@ -178,6 +179,26 @@ class ActionDispatcher:
                                     (time.time(), item['id']))
                     event('ENTRY_REVISION_SUPERSEDED', superseded_job=item['id'])
 
+    async def maintain_profit(self, name):
+        executor = self.executors[name]
+        if getattr(executor.config, 'profit_transfer_enabled', False) is not True:
+            return
+        # A queued market exit always goes first. Settlement uses this same
+        # worker, not a concurrent task touching the trading account.
+        row = self.next_job(name)
+        if row is not None and row['priority'] == 0:
+            return
+        try:
+            await executor.maintain_profit_transfers()
+        except Exception:
+            logging.getLogger(__name__).exception('PROFIT_MAINTENANCE_FAILED')
+
+    async def wait_for_work(self, name):
+        try:
+            await asyncio.wait_for(self.wakes[name].wait(), timeout=30)
+        except asyncio.TimeoutError:
+            pass
+
     async def worker(self, name):
         token = exchange_context.set(name)
         executor = self.executors[name]
@@ -202,7 +223,11 @@ class ActionDispatcher:
                 self.wakes[name].clear()
                 row = self.next_job(name)
                 if row is None:
-                    await self.wakes[name].wait()
+                    await self.maintain_profit(name)
+                    # Recheck after maintenance awaits: dispatch() may have
+                    # enqueued an exit while the settlement API was running.
+                    if self.next_job(name) is None:
+                        await self.wait_for_work(name)
                     continue
                 self.current[name] = row['id']
                 jt = job_context.set(row['id'])
@@ -228,7 +253,13 @@ class ActionDispatcher:
                             break
                     status, error = 'done', None
                     self.invalidate_entry_revisions(name, row, actions)
-                    if any(r.action_type is ActionType.CLOSE_MARKET and r.status == 'executed' for r in results):
+                    empty_full_exit = (any(r.action_type is ActionType.CLOSE_MARKET and r.status == 'ignored'
+                                           for r in results)
+                        and any(a.type is ActionType.CLOSE_MARKET and (a.fraction or Decimal('1')) >= 1
+                                and a.target in {TargetKind.ALL_ACTIVE, TargetKind.SYMBOLS} for a in actions))
+                    # An entry awaiting profit settlement has no orders yet.
+                    # A full exit still supersedes it when the account is flat.
+                    if empty_full_exit or any(r.action_type is ActionType.CLOSE_MARKET and r.status == 'executed' for r in results):
                         self.invalidate_older(name, row, actions)
                     event('JOB_COMPLETED' , results=[f'{r.action_type.value}:{r.status}' for r in results])
                     self.last_completed[name] = time.time()
@@ -237,6 +268,9 @@ class ActionDispatcher:
                 except EntryInterrupted as exc:
                     status, error = 'superseded', str(exc)
                     event('JOB_SUPERSEDED', reason=error)
+                except ProfitSettlementPending as exc:
+                    status, error = 'pending', str(exc)
+                    event('JOB_WAITING_FOR_PROFIT_SETTLEMENT', reason=error)
                 except Exception as exc:
                     status, error = 'failed', str(exc)
                     logging.getLogger(__name__).exception('JOB_FAILED')
@@ -245,6 +279,11 @@ class ActionDispatcher:
                                     (status, error, time.time(), row['id']))
                 self.current.pop(name, None)
                 job_context.reset(jt)
+                if not self.stopping:
+                    if status == 'pending' and error:
+                        await self.wait_for_work(name)
+                    else:
+                        await self.maintain_profit(name)
         finally:
             exchange_context.reset(token)
 

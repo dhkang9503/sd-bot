@@ -85,6 +85,9 @@ class Settings:
     queue_file: Path = PROJECT_ROOT / 'live' / 'execution_queue.sqlite3'
     gate_order_headroom: int = 0
     okx_order_headroom: int = 25
+    gate_profit_transfer_enabled: bool = False
+    okx_profit_transfer_enabled: bool = False
+    profit_transfer_pct: Decimal = Decimal('50')
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -101,6 +104,11 @@ class Settings:
         okx_points = _int('OKX_ENTRY_GRID_POINTS', 95)
         okx_headroom = _int('OKX_ORDER_HEADROOM', 25)
         gate_headroom = _int('GATE_ORDER_HEADROOM', 0)
+        profit_transfer_pct = _decimal('PROFIT_TRANSFER_PCT', '50')
+        if not profit_transfer_pct.is_finite() or not 0 < profit_transfer_pct <= 100:
+            raise ValueError('PROFIT_TRANSFER_PCT must be above 0 and at most 100')
+        if _bool('GATE_PROFIT_TRANSFER_ENABLED') and os.getenv('GATE_SETTLE', 'usdt').lower() != 'usdt':
+            raise ValueError('Gate profit transfers require GATE_SETTLE=usdt')
         grid_points = _int('GATE_ENTRY_GRID_POINTS', grid_points)
         if not gate_enabled and not okx_enabled:
             raise ValueError('at least one exchange must be enabled')
@@ -156,6 +164,9 @@ class Settings:
             okx_passphrase=os.getenv('OKX_PASSPHRASE'), okx_host=os.getenv('OKX_API_HOST', 'https://www.okx.com').rstrip('/'),
             okx_demo=_bool('OKX_DEMO', True), okx_live_trading=okx_live,
             okx_grid_points=okx_points, okx_order_headroom=okx_headroom, gate_order_headroom=gate_headroom,
+            gate_profit_transfer_enabled=_bool('GATE_PROFIT_TRANSFER_ENABLED'),
+            okx_profit_transfer_enabled=_bool('OKX_PROFIT_TRANSFER_ENABLED'),
+            profit_transfer_pct=profit_transfer_pct,
             okx_state_file=Path(os.getenv('OKX_STATE_FILE', str(PROJECT_ROOT / 'live' / 'okx_state.json'))),
             queue_file=Path(os.getenv('EXECUTION_QUEUE_FILE', str(PROJECT_ROOT / 'live' / 'execution_queue.sqlite3'))),
             duplicate_action_window_seconds=_int(
@@ -167,3 +178,4 @@ class Settings:
             state_file=Path(os.getenv("TRADING_STATE_FILE", str(state_default))),
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
         )
+

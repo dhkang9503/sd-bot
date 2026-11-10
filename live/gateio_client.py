@@ -230,6 +230,54 @@ class GateIOClient:
         )
         return dict(data)
 
+    async def get_closed_positions(self, symbol: str, since: float) -> list[dict[str, Any]]:
+        rows, offset = [], 0
+        while True:
+            page = await self._request('GET', f'/futures/{self.settle}/position_close',
+                params={'contract': gate_contract(symbol), 'from': max(0, int(since) - 1),
+                        'to': int(time.time()), 'limit': 100, 'offset': offset}, private=True)
+            if not isinstance(page, list):
+                raise RuntimeError('Gate position history is not a list')
+            for row in page:
+                if row['contract'] != gate_contract(symbol):
+                    raise RuntimeError('Gate position history contract mismatch')
+                # pnl is the total; pnl_pnl is price-only P/L. Do not subtract
+                # the fee and funding components from pnl a second time.
+                rows.append({'key': f"{row['contract']}:{row['side']}:{row['first_open_time']}",
+                    'symbol': symbol, 'side': row['side'].upper(),
+                    'opened_at': str(row['first_open_time']), 'closed_at': str(row['time']),
+                    'net_pnl': row['pnl'], 'closed_quantity': str(abs(Decimal(row['accum_size']))),
+                    'fully_closed': True})
+            if len(page) < 100:
+                return rows
+            if offset and page == previous:
+                raise RuntimeError('Gate position history pagination did not advance')
+            previous, offset = page, offset + 100
+
+    async def transfer_profit(self, amount: str, client_id: str) -> str:
+        self._require_live()
+        if self.settle != 'usdt' or not Decimal(amount).is_finite() or Decimal(amount) <= 0:
+            raise ValueError('profit transfer requires a positive USDT amount')
+        # This endpoint has no client transfer ID. Persist submitting before
+        # calling it and never repeat a POST with an unknown result.
+        row = await self._request('POST', '/wallet/transfers', private=True,
+            body={'currency': 'USDT', 'from': 'futures', 'to': 'spot',
+                  'settle': 'usdt', 'amount': amount})
+        if not isinstance(row, dict) or not row.get('tx_id'):
+            raise RuntimeError('Gate transfer accepted without a transaction ID; review required')
+        return str(row['tx_id'])
+
+    async def get_profit_transfer(self, transfer_id: str | None, client_id: str):
+        if not transfer_id:
+            raise RuntimeError('Gate transfer result unknown without tx_id; review required, POST will not be retried')
+        row = await self._request('GET', '/wallet/transfers',
+                                  params={'tx_id': transfer_id}, private=True)
+        if str(row['tx_id']) != str(transfer_id):
+            raise RuntimeError('Gate transfer transaction ID mismatch')
+        return {'id': str(row['tx_id']), 'state': row['status'], 'currency': row['currency'],
+                'amount': row['amount'], 'correct_route': row['from_account'] == 'futures'
+                    and row['to_account'] == 'spot' and row.get('settle') == 'usdt'}
+
     async def get_open_futures_orders(self, symbol: str) -> list[dict[str, Any]]:
         orders: dict[str, dict[str, Any]] = {}
         last_id = None

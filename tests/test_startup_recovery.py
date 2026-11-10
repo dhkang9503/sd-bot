@@ -393,6 +393,8 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
             telegram_api_id=123, telegram_api_hash="test", telegram_session=self.path.parent / "session",
             gate_enabled=True, okx_enabled=False, okx_grid_points=95,
             gate_order_headroom=0, okx_order_headroom=25, queue_file=self.path.parent / 'queue.sqlite3',
+            gate_profit_transfer_enabled=False, okx_profit_transfer_enabled=False,
+            profit_transfer_pct=Decimal('50'),
         )
         self.write_message()
         self.gate.close = AsyncMock()
@@ -420,3 +422,4 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+

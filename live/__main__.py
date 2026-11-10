@@ -97,7 +97,10 @@ async def async_main() -> None:
                 grid_points=settings.entry_grid_points if name == 'GATE' else settings.okx_grid_points,
                 margin_mode='cross', duplicate_window_seconds=settings.duplicate_action_window_seconds,
                 trigger_expiration_seconds=settings.trigger_expiration_seconds,
-                order_headroom=settings.gate_order_headroom if name == 'GATE' else settings.okx_order_headroom))
+                order_headroom=settings.gate_order_headroom if name == 'GATE' else settings.okx_order_headroom,
+                profit_transfer_enabled=(settings.gate_profit_transfer_enabled if name == 'GATE'
+                                         else settings.okx_profit_transfer_enabled),
+                profit_transfer_pct=settings.profit_transfer_pct))
         dispatcher = ActionDispatcher(settings.queue_file, executors, receipt_state)
         runner = TelegramTradingRunner(api_id=settings.telegram_api_id, api_hash=settings.telegram_api_hash,
             session=settings.telegram_session, chat_id=settings.telegram_chat_id,
@@ -108,7 +111,10 @@ async def async_main() -> None:
         await recover_exchanges(settings, dispatcher, runner)
         dispatcher.start()
         event('BOT_STARTED', exchanges=list(executors), gate_grid=settings.entry_grid_points,
-              okx_grid=settings.okx_grid_points, reserve=settings.margin_reserve_pct)
+              okx_grid=settings.okx_grid_points, reserve=settings.margin_reserve_pct,
+              gate_profit_transfer=settings.gate_profit_transfer_enabled,
+              okx_profit_transfer=settings.okx_profit_transfer_enabled,
+              profit_transfer_pct=settings.profit_transfer_pct)
         health_task = asyncio.create_task(heartbeat(dispatcher, runner))
         await runner.run()
     finally:
@@ -139,3 +145,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

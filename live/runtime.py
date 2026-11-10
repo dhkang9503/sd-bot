@@ -38,8 +38,17 @@ async def recover_exchanges(settings, dispatcher, runner):
             account = await gateway.get_account()
             event('ACCOUNT_SNAPSHOT', account=account)
         await executor.resume_market_exits()
+        try:
+            await executor.maintain_profit_transfers()
+        except Exception as exc:
+            # An unresolved transfer must not stop this worker from receiving
+            # a queued market exit. Only new entries wait for settlement.
+            event('PROFIT_STARTUP_PENDING', destination=name, error=str(exc))
         await executor.resume_entry_protections()
-        await executor.resume_entry_submissions()
+        if not executor.profit.enabled or not executor.profit.pending():
+            await executor.resume_entry_submissions()
+        else:
+            event('ENTRY_RECOVERY_WAITING_FOR_PROFIT', destination=name)
         await executor.resume_entry_amendments()
         if body is None:
             return

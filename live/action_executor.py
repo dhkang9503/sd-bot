@@ -18,6 +18,7 @@ from .market_exit import MarketExiter
 from .entry_submission import EntrySubmission
 from .trigger_submission import TriggerSubmission
 from .logging_setup import event, job_context
+from .profit_transfer import ProfitTransfer
 from .trading_message_parser import (
     Action,
     ActionType,
@@ -105,10 +106,14 @@ class ExecutionConfig:
     duplicate_window_seconds: int
     trigger_expiration_seconds: int
     order_headroom: int = 0
+    profit_transfer_enabled: bool = False
+    profit_transfer_pct: Decimal = Decimal('50')
 
     def __post_init__(self) -> None:
         if self.grid_points <= 0:
             raise ValueError("grid_points must be positive")
+        if not self.profit_transfer_pct.is_finite() or not 0 < self.profit_transfer_pct <= 100:
+            raise ValueError('profit_transfer_pct must be above 0 and at most 100')
 
 @dataclass(frozen=True)
 class ExecutionResult:
@@ -169,6 +174,12 @@ class ActionExecutor:
         # Serial execution keeps cancellation, closing, and replacement atomic here.
         self._lock = asyncio.Lock()
         self.checkpoint = None
+        self.profit = ProfitTransfer(self)
+
+    async def maintain_profit_transfers(self) -> None:
+        if self.profit.enabled:
+            async with self._lock:
+                await self.profit.tick()
 
     async def entry_checkpoint(self, signal_id: int, symbol: str) -> None:
         if self.checkpoint is not None:
@@ -439,6 +450,7 @@ class ActionExecutor:
             raise ExecutionRejected('entry plan was cancelled by an exit or already terminated')
         submissions = self.state.entry_submissions()
         if str(action.signal_id) in submissions:
+            await self.profit.before_entry()
             if submissions[str(action.signal_id)]['revision_hash'] != plan_hash:
                 raise ExecutionRejected('initial entry is incomplete; resolve it before editing')
             count = await EntrySubmission(self).resume(action.signal_id)
@@ -464,6 +476,8 @@ class ActionExecutor:
             raise ExecutionRejected("entry replacement is pending; resolve it before a new entry plan")
         if requested_allocation > 100:
             raise ExecutionRejected("entry weights exceed 100%")
+
+        await self.profit.before_entry()
 
         active = self.state.active_signal_for_symbol(symbol)
         if active and active["signal_id"] != action.signal_id:
@@ -557,6 +571,7 @@ class ActionExecutor:
             local_id = (f'sd{action.signal_id}l{output["step"]}g{output["grid_index"]}{plan_hash[:5]}'[:26]
                         if action.signal_id > 0 else 'sdi' + identity[:23])
             journal['outputs'].append(dict(output, local_id=local_id, phase='planned'))
+        profit_record = await self.profit.new_record(action)
         self.state.begin_entry(
             action,
             plan_hash, journal,
@@ -565,7 +580,11 @@ class ActionExecutor:
             sizing_capital=usable_capital,
             entry_policy=entry_policy(self.config),
             source_leverage=source_action.leverage,
+            profit_record=profit_record,
         )
+        if profit_record:
+            self.profit.log('PROFIT_TRACKING_STARTED', profit_record,
+                            pct=profit_record['pct'], started_at=profit_record['started_at'])
         order_count = await EntrySubmission(self).resume(action.signal_id)
         return ExecutionResult(action.type, "executed", f"placed {order_count} entry orders")
 
