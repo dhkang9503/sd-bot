@@ -16,7 +16,7 @@ from telethon import TelegramClient, events
 from .action_executor import ActionExecutor
 from .state_store import StateStore, action_json
 from .trading_message_parser import (
-    ActionType, TargetKind, ignored_message_keyword, parse_message,
+    ActionType, TargetKind, ENTRY_REPLY_STOP_REASON, ignored_message_keyword, parse_message,
 )
 
 
@@ -215,11 +215,22 @@ class TelegramTradingRunner:
             if entry is None:
                 continue
             plan_hash = hashlib.sha256(action_json(entry).encode("utf-8")).hexdigest()
+            restored = False
             for state in getattr(self, 'signal_states', (self.state,)):
                 if state.get_signal(signal_id) is None:
+                    if any(action.reason == ENTRY_REPLY_STOP_REASON and action.signal_id == signal_id
+                           for action in actions):
+                        active = state.active_signal_for_symbol(entry.symbols[0])
+                        if active and active['signal_id'] != signal_id:
+                            LOGGER.info('reply stop target not restored signal=%s active_signal=%s',
+                                        signal_id, active['signal_id'])
+                            continue
                     state.upsert_signal(entry, plan_hash)
-            LOGGER.info(
-                "restored reply target without replaying entry signal=%s symbol=%s",
-                signal_id,
-                entry.symbols[0],
-            )
+                    restored = True
+            if restored:
+                LOGGER.info(
+                    "restored reply target without replaying entry signal=%s symbol=%s",
+                    signal_id,
+                    entry.symbols[0],
+                )
+

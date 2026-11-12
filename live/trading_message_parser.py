@@ -91,6 +91,7 @@ UNSUPPORTED_ASSET_RE = re.compile(
 )
 
 PRICE_TOKEN_RE = re.compile(r"(?<![\w.])(?P<number>\d[\d,.]*)(?P<unit>[Kk$])?")
+ENTRY_REPLY_STOP_REASON = 'ENTRY_REPLY_STOP_LOSS'
 
 
 def ignored_message_keyword(text: str) -> str | None:
@@ -415,6 +416,19 @@ def parse_message(
         )
 
     symbols = _symbols(normalized)
+    # These observed short commands have no asset name. They are executable
+    # only as direct replies; the executor must also resolve a current entry.
+    # Full-match keeps quotes, negation and future plans out of this new rule.
+    if re.fullmatch(r'(?:손절하자|시장가\s+손절할게)[!.~]*', normalized):
+        if reply_to_message_id is not None and reply_to_message_id > 0:
+            return (_control_action(
+                ActionType.CLOSE_MARKET, message_id, reply_to_message_id, (),
+                fraction=Decimal('1'), reason=ENTRY_REPLY_STOP_REASON,
+            ),)
+        return (_control_action(
+            ActionType.NOOP, message_id, reply_to_message_id, (),
+            reason='ENTRY_REPLY_REQUIRED',
+        ),)
     trade_words = re.search(
         r"롱|숏|진입|매수|익절|반익|반본|손절|본절|본전|평단|폐기|취소|"
         r"던져|던지|탈출|털어|무포지션|SL|TP",
@@ -570,3 +584,4 @@ def parse_record(record: Mapping[str, Any]) -> tuple[Action, ...]:
         message_id=record.get("id"),
         reply_to_message_id=record.get("reply_to_message_id"),
     )
+

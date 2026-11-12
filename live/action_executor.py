@@ -22,6 +22,7 @@ from .profit_transfer import ProfitTransfer
 from .trading_message_parser import (
     Action,
     ActionType,
+    ENTRY_REPLY_STOP_REASON,
     PriceMode,
     Side,
     TargetKind,
@@ -606,6 +607,15 @@ class ActionExecutor:
         return ExecutionResult(action.type, "executed", f"cancelled {count} entry orders")
 
     async def _close_market(self, action: Action, *, following_actions: tuple[Action, ...] = ()) -> ExecutionResult:
+        if action.reason == ENTRY_REPLY_STOP_REASON:
+            owner = self.state.get_signal(action.signal_id) if action.signal_id is not None else None
+            active = self.state.active_signal_for_symbol(owner['symbol']) if owner else None
+            if (action.target is not TargetKind.SIGNAL or not owner or not owner.get('entries')
+                    or owner['status'] not in {'ACTIVE', 'PARTIAL'}
+                    or active is not None and active['signal_id'] != action.signal_id):
+                event('ENTRY_REPLY_STOP_IGNORED', signal_id=action.signal_id,
+                      message_id=action.source_message_id, reason='no current entry reply mapping')
+                return ExecutionResult(action.type, 'ignored', 'no current entry reply mapping')
         # A market exit ends the entry plan even if its limits never filled.
         # ALL_ACTIVE historically also closes live supported positions without
         # stored signals. Preserve that scope while including pending plans.
