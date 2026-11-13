@@ -102,6 +102,36 @@ class ProfitAdapterTests(unittest.IsolatedAsyncioTestCase):
             await c.get_profit_transfer(None, 'client')
         c._request.assert_not_awaited()
 
+    async def test_gate_production_uppercase_settlement_is_confirmed_by_get_only(self):
+        c = self.gate()
+        row = {'tx_id': '2002131203990', 'status': 'success', 'currency': 'USDT',
+               'amount': '0.29528799', 'from_account': 'futures', 'to_account': 'spot', 'settle': 'USDT'}
+        c._request = AsyncMock(return_value=row)
+        result = await c.get_profit_transfer('2002131203990', 'existing-client')
+        self.assertTrue(result['correct_route'])
+        self.assertEqual('success', result['state'])
+        self.assertEqual('0.29528799', result['amount'])
+        self.assertEqual(row, result['details'])
+        c._request.assert_awaited_once_with('GET', '/wallet/transfers',
+                                          params={'tx_id': '2002131203990'}, private=True)
+
+    async def test_gate_transfer_identifiers_ignore_case_but_not_different_or_missing_routes(self):
+        c = self.gate()
+        row = {'tx_id': '123', 'status': ' SUCCESS ', 'currency': ' usdt ',
+               'amount': '50.00000000', 'from_account': ' FUTURES ', 'to_account': ' SPOT ', 'settle': ' USDT '}
+        c._request = AsyncMock(return_value=row)
+        result = await c.get_profit_transfer('123', 'client')
+        self.assertEqual(('success', 'USDT', True),
+                         (result['state'], result['currency'], result['correct_route']))
+        for changes in ({'settle': 'BTC'}, {'settle': None}, {'settle': ''},
+                        {'from_account': 'spot'}, {'to_account': 'futures'}):
+            with self.subTest(changes=changes):
+                c._request = AsyncMock(return_value={**row, **changes})
+                self.assertFalse((await c.get_profit_transfer('123', 'client'))['correct_route'])
+        del row['settle']
+        c._request = AsyncMock(return_value=row)
+        self.assertFalse((await c.get_profit_transfer('123', 'client'))['correct_route'])
+
     async def test_okx_internal_transfer_uses_client_identity_and_funding_destination(self):
         c = self.okx()
         c._request = AsyncMock(return_value=[{'transId': '123'}])

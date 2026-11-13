@@ -274,9 +274,20 @@ class GateIOClient:
                                   params={'tx_id': transfer_id}, private=True)
         if str(row['tx_id']) != str(transfer_id):
             raise RuntimeError('Gate transfer transaction ID mismatch')
-        return {'id': str(row['tx_id']), 'state': row['status'], 'currency': row['currency'],
-                'amount': row['amount'], 'correct_route': row['from_account'] == 'futures'
-                    and row['to_account'] == 'spot' and row.get('settle') == 'usdt'}
+        # Gate returns settlement currency as "USDT" in production, although
+        # requests and documentation examples use "usdt". Normalize identifiers
+        # only; missing or different currencies/routes must still fail validation.
+        def token(key):
+            value = row.get(key)
+            return value.strip().lower() if isinstance(value, str) else ''
+        details = {key: row.get(key) for key in (
+            'tx_id', 'status', 'currency', 'amount', 'from_account', 'to_account', 'settle')}
+        event('PROFIT_TRANSFER_STATUS', transfer=details)
+        return {'id': str(row['tx_id']), 'state': token('status'),
+                'currency': token('currency').upper(), 'amount': row['amount'],
+                'correct_route': token('from_account') == 'futures'
+                    and token('to_account') == 'spot' and token('settle') == 'usdt',
+                'details': details}
 
     async def get_open_futures_orders(self, symbol: str) -> list[dict[str, Any]]:
         orders: dict[str, dict[str, Any]] = {}

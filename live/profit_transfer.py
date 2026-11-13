@@ -277,6 +277,11 @@ class ProfitTransfer:
             return
         if (result['currency'] != 'USDT' or number(result['amount']) != number(record['amount'])
                 or not result['correct_route']):
+            self.log('PROFIT_TRANSFER_MISMATCH', record,
+                     transfer_id=record.get('transfer_id'),
+                     expected={'currency': 'USDT', 'amount': record['amount'], 'correct_route': True},
+                     actual={key: result.get(key) for key in (
+                         'id', 'state', 'currency', 'amount', 'correct_route', 'details')})
             raise RuntimeError('profit transfer response does not match persisted intent')
         if result['state'] == 'success':
             self.save(ledger, record, phase='confirmed', transfer_id=result['id'], error=None)

@@ -2,17 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import os
 import tempfile
 import unittest
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from live.action_executor import ActionExecutor, ExecutionConfig
 from live.dispatcher import ActionDispatcher
 from live.exchange import ExchangeError
+from live.gateio_client import GateIOClient
 from live.profit_transfer import ProfitSettlementPending
+from live.runtime import recover_exchanges
 from live.state_store import StateStore
 from live.trading_message_parser import parse_message
 from tests.test_live_action_executor import FakeGate
@@ -465,6 +469,88 @@ class ProfitTransferTests(unittest.IsolatedAsyncioTestCase):
         await self.executor.maintain_profit_transfers()
         self.assertEqual(1, len(self.gate.transfers))
         self.assertEqual('confirmed', self.records()[0]['phase'])
+
+    async def test_transfer_mismatch_logs_expected_and_actual_and_blocks_new_entry(self):
+        record = await self.enter()
+        await self.fill()
+        await self.close(record)
+        query = self.gate.get_profit_transfer
+        for changes in ({'amount': '999'}, {'currency': 'BTC'}, {'correct_route': False}):
+            with self.subTest(changes=changes):
+                async def wrong(*args):
+                    return {**await query(*args), **changes}
+                self.gate.get_profit_transfer = wrong
+                with self.assertLogs('live.events', level='INFO') as logs:
+                    with self.assertRaisesRegex(RuntimeError, 'does not match'):
+                        await self.settle()
+                mismatch = next(r for r in logs.records if r.event == 'PROFIT_TRANSFER_MISMATCH')
+                self.assertEqual({'currency': 'USDT', 'amount': '50.00000000', 'correct_route': True},
+                                 mismatch.fields['expected'])
+                for key, value in changes.items():
+                    self.assertEqual(value, mismatch.fields['actual'][key])
+                self.restart()
+                with self.assertRaises(ProfitSettlementPending):
+                    await self.enter(message=2)
+                self.assertEqual('submitting', self.records()[0]['phase'])
+                self.assertEqual(1, len(self.gate.transfers))
+                self.assertFalse(self.gate.open_futures_orders['BTCUSDT'])
+
+    async def test_restart_confirms_uppercase_gate_transfer_then_recovers_with_new_balance(self):
+        import live.runtime as runtime
+        self.config = replace(self.config, profit_transfer_pct=Decimal('30'))
+        self.restart()
+        record = await self.enter(message=1589)
+        await self.fill()
+        await self.close(record, pnl='0.984293302')
+        query = self.gate.get_profit_transfer
+        async def old_validation(*args):
+            return {**await query(*args), 'correct_route': False}
+        self.gate.get_profit_transfer = old_validation
+        with self.assertRaisesRegex(RuntimeError, 'does not match'):
+            await self.settle()
+        self.assertEqual('0.29528799', self.records()[0]['amount'])
+        self.assertEqual('submitting', self.records()[0]['phase'])
+        # Simulate the deployed fix reading the already accepted transfer after
+        # restart. The production adapter is used; its only request must be GET.
+        adapter = GateIOClient(api_key='test', api_secret='test', host='https://example.invalid')
+        adapter._request = AsyncMock(return_value={
+            'tx_id': self.records()[0]['transfer_id'], 'status': 'success', 'currency': 'USDT',
+            'amount': '0.29528799', 'from_account': 'futures', 'to_account': 'spot', 'settle': 'USDT'})
+        self.gate.get_profit_transfer = adapter.get_profit_transfer
+        self.gate.account.update(total='1005.914589769367', available='1005.914589769367')
+        self.restart()
+        okx = FakeGate()
+        okx.validate_account = AsyncMock()
+        okx_state = StateStore(self.path / 'okx.json')
+        okx_executor = ActionExecutor(okx, okx_state, replace(self.config, profit_transfer_enabled=False))
+        await okx_executor.execute_many(parse_message(ENTRY, message_id=1589))
+        okx_posts = len([v for name, v in okx.calls if name == 'create_futures_order'])
+        path = self.path / 'recover_msg.txt'
+        path.write_text(ENTRY)
+        os.utime(path, (self.clock + 1, self.clock + 1))
+        runner = SimpleNamespace(recent_messages=AsyncMock(return_value=[]))
+        dispatcher = ActionDispatcher(self.path / 'recover.sqlite3',
+                                      {'GATE': self.executor, 'OKX': okx_executor})
+        try:
+            with patch.object(runtime, 'PROJECT_ROOT', self.path):
+                await recover_exchanges(None, dispatcher, runner)
+                await dispatcher.startup['GATE']()
+                await dispatcher.startup['OKX']()
+                # Completed venue receipts make repeating startup idempotent.
+                await dispatcher.startup['GATE']()
+                await dispatcher.startup['OKX']()
+            self.assertEqual('confirmed', self.records()[0]['phase'])
+            self.assertIsNone(self.records()[0]['error'])
+            self.assertEqual(1, len(self.gate.transfers))
+            self.assertTrue(adapter._request.await_count)
+            self.assertTrue(all(call.args[0] == 'GET' for call in adapter._request.await_args_list))
+            self.assertEqual(Decimal('1005.914589769367') * Decimal('.97'),
+                             Decimal(self.state.get_signal(1589)['sizing_capital']))
+            self.assertEqual(2, len(self.gate.open_futures_orders['BTCUSDT']))
+            self.assertEqual(okx_posts, len([v for name, v in okx.calls if name == 'create_futures_order']))
+            self.assertFalse(path.exists())
+        finally:
+            await dispatcher.close()
 
     async def test_confirmed_failed_transfer_gets_a_new_attempt_identity(self):
         record = await self.enter()
