@@ -1,0 +1,46 @@
+name: Read Gate transfer details
+on:
+  push:
+    branches: [fix/gate-transfer-diagnosis-20261113]
+    paths: [.github/workflows/read-gate-transfer.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      SSH_KEY: ${{ secrets.SSH_KEY }}
+    steps:
+      - name: Require private repository
+        env:
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+        run: test "$REPOSITORY_PRIVATE" = "true"
+      - name: Query existing transfer (GET only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SSH_HOST"
+          test -n "$SSH_USER"
+          test -n "$SSH_KEY"
+          umask 077
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > "$RUNNER_TEMP/key"
+          ssh-keyscan -T 10 -H "$SSH_HOST" > "$RUNNER_TEMP/known_hosts"
+          test -s "$RUNNER_TEMP/known_hosts"
+          ssh -i "$RUNNER_TEMP/key" -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "$SSH_USER@$SSH_HOST" 'cd /home/ubuntu/sd-bot && .venv/bin/python -' <<'PY'
+          import asyncio, json
+          from dotenv import dotenv_values
+          from live.gateio_client import GateIOClient
+          async def main():
+              env = dotenv_values('.env')
+              async with GateIOClient(api_key=env['GATE_API_KEY'], api_secret=env['GATE_API_SECRET'], host=env.get('GATE_API_HOST', 'https://api.gateio.ws'), live_trading=False) as client:
+                  row = await client._request('GET', '/wallet/transfers', params={'tx_id': '2002131203990'}, private=True)
+                  allowed = ('tx_id', 'status', 'currency', 'amount', 'from_account', 'to_account', 'settle', 'currency_pair')
+                  print('[transfer-detail] ' + json.dumps({key: row.get(key) for key in allowed}, ensure_ascii=False))
+          asyncio.run(main())
+          PY
+      - name: Remove temporary SSH key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/known_hosts"
