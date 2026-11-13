@@ -39,14 +39,10 @@ jobs:
                   row = await client._request('GET', '/wallet/transfers', params={'tx_id': '2002131203990'}, private=True)
                   allowed = ('tx_id', 'status', 'currency', 'amount', 'from_account', 'to_account', 'settle', 'currency_pair')
                   print('[transfer-detail] ' + json.dumps({key: row.get(key) for key in allowed}, ensure_ascii=False))
-                  balances = await client._request('GET', '/spot/accounts', params={'currency': 'USDT'}, private=True)
-                  print('[spot-balances] ' + json.dumps([{k: r.get(k) for k in ('currency', 'available', 'locked')} for r in balances]))
                   import time
                   start = int(time.time()) - 7200
                   books = await client._request('GET', '/futures/usdt/account_book', params={'type': 'dnw', 'from': start, 'limit': 100}, private=True)
                   print('[futures-transfers] ' + json.dumps([{k: r.get(k) for k in ('id', 'time', 'type', 'change', 'balance', 'text')} for r in books]))
-                  books = await client._request('GET', '/spot/account_book', params={'currency': 'USDT', 'from': start, 'limit': 100}, private=True)
-                  print('[spot-book] ' + json.dumps([{k: r.get(k) for k in ('id', 'time', 'type', 'change', 'balance', 'text')} for r in books]))
           asyncio.run(main())
           PY
       - name: Remove temporary SSH key
