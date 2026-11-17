@@ -6,7 +6,7 @@ import asyncio
 import logging
 from decimal import Decimal
 
-from .action_executor import ActionExecutor, ExecutionConfig, ENTRY_WEIGHT_SCALE_PCT
+from .action_executor import ActionExecutor, ExecutionConfig
 from .config import PROJECT_ROOT, Settings
 from .gateio_client import GateIOClient
 from .recovery import recover_startup_message
@@ -112,7 +112,6 @@ async def async_main() -> None:
         dispatcher.start()
         event('BOT_STARTED', exchanges=list(executors), gate_grid=settings.entry_grid_points,
               okx_grid=settings.okx_grid_points, reserve=settings.margin_reserve_pct,
-              entry_weight_scale_pct=ENTRY_WEIGHT_SCALE_PCT,
               gate_profit_transfer=settings.gate_profit_transfer_enabled,
               okx_profit_transfer=settings.okx_profit_transfer_enabled,
               profit_transfer_pct=settings.profit_transfer_pct)

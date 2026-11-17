@@ -31,19 +31,34 @@ from .trading_message_parser import (
 
 LOGGER = logging.getLogger(__name__)
 SUPPORTED_SYMBOLS = ("BTCUSDT", "ETHUSDT")
-ENTRY_WEIGHT_SCALE_PCT = Decimal("50")
+FIVE_LEG_EXECUTION_WEIGHTS = {
+    1: Decimal("20"),
+    2: Decimal("25"),
+    3: Decimal("20"),
+    4: Decimal("20"),
+    5: Decimal("15"),
+}
+
+
+def _is_five_equal_entry_plan(action: Action) -> bool:
+    return (
+        len(action.entries) == 5
+        and {leg.step for leg in action.entries} == set(FIVE_LEG_EXECUTION_WEIGHTS)
+        and all(leg.weight_pct == Decimal("20") for leg in action.entries)
+    )
 
 
 def _execution_entry_plan(action: Action) -> Action:
-    """Scale raw message weights once at the shared execution boundary.
-
-    Parser/queue/recovery actions retain the original weights. Persisted order
-    journals already contain execution quantities and are resumed unchanged.
-    """
-    return replace(action, entries=tuple(
-        replace(leg, weight_pct=leg.weight_pct * ENTRY_WEIGHT_SCALE_PCT / 100)
-        for leg in action.entries
-    ))
+    """Override only a complete five-step plan with 20% on every step."""
+    if _is_five_equal_entry_plan(action):
+        return replace(
+            action,
+            entries=tuple(
+                replace(leg, weight_pct=FIVE_LEG_EXECUTION_WEIGHTS[leg.step])
+                for leg in action.entries
+            ),
+        )
+    return action
 
 
 class ExecutionRejected(RuntimeError):
@@ -399,9 +414,6 @@ class ActionExecutor:
         if symbol not in SUPPORTED_SYMBOLS:
             raise ExecutionRejected(f"unsupported symbol: {symbol}")
         source_action = action
-        # Scaling must not make an invalid original pick (e.g. duplicate extra
-        # legs taking its allocation over 100%) executable.
-        source_allocation = sum((leg.weight_pct for leg in source_action.entries), Decimal("0"))
         previous = self.state.get_signal(action.signal_id)
         action = _execution_entry_plan(action)
         if not 1 <= action.leverage <= self.config.max_leverage:
@@ -439,8 +451,6 @@ class ActionExecutor:
             raise ExecutionRejected('entry plan was cancelled by an exit or already terminated')
         submissions = self.state.entry_submissions()
         if str(action.signal_id) in submissions:
-            if source_allocation > 100:
-                raise ExecutionRejected("entry weights exceed 100%")
             await self.profit.before_entry()
             if submissions[str(action.signal_id)]['revision_hash'] != plan_hash:
                 raise ExecutionRejected('initial entry is incomplete; resolve it before editing')
@@ -461,13 +471,11 @@ class ActionExecutor:
                 and not previous.get("entry_edit_disabled")
                 and previous.get("account_total_at_entry") is not None):
             await self._sync_entry_protection(action, previous)
-            if source_allocation > 100:
-                raise ExecutionRejected("entry weights exceed 100%")
             detail = await EntryAmender(self).amend(action, plan_hash)
             return ExecutionResult(action.type, "executed", detail)
         if pending:
             raise ExecutionRejected("entry replacement is pending; resolve it before a new entry plan")
-        if requested_allocation > 100 or source_allocation > 100:
+        if requested_allocation > 100:
             raise ExecutionRejected("entry weights exceed 100%")
 
         await self.profit.before_entry()

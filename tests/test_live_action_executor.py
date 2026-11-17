@@ -223,7 +223,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
             [Decimal("77800.0"), Decimal("78033.3"), Decimal("78266.7"), Decimal("78500.0")],
             [order["price"] for order in orders[:4]],
         )
-        self.assertEqual([-15, -15, -15, -15], [order["size"] for order in orders[:4]])
+        self.assertEqual([-30, -30, -30, -30], [order["size"] for order in orders[:4]])
         self.assertEqual(20, len(self.state.open_orders(kinds=("ENTRY",))))
 
         stored = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -254,14 +254,14 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(20, len(orders))
         self.assertEqual([Decimal("79400"), Decimal("80000"), Decimal("80600"), Decimal("81200")],
                          [order["price"] for order in orders[:4]])
-        # Each first-leg order uses half of the message weight: $240 notional.
-        self.assertEqual([30, 30, 29, 29], [order["size"] for order in orders[:4]])
+        # Each first-leg order uses $1,000 × 96% × 5% × 10x = $480 notional.
+        self.assertEqual([60, 60, 59, 59], [order["size"] for order in orders[:4]])
         self.assertEqual(
             [Decimal("78000"), Decimal("78266.7"), Decimal("78533.3"), Decimal("78800")],
             [order["price"] for order in orders[4:8]],
         )
         self.assertEqual("1000", self.state.get_signal(1068)["account_total_at_entry"])
-        self.assertEqual("480", self.state.get_signal(1068)["planned_margin"])
+        self.assertEqual("960", self.state.get_signal(1068)["planned_margin"])
 
     def five_leg_actions(self):
         return parse_record({
@@ -271,7 +271,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
             ) + "\n익절가 대기\n손절가 대기",
         })
 
-    async def test_five_equal_legs_use_half_message_weights_for_actual_grid_orders(self):
+    async def test_five_equal_legs_use_custom_weights_for_actual_grid_orders(self):
         actions = self.five_leg_actions()
 
         with self.assertLogs("live.action_executor", level="INFO") as captured:
@@ -280,12 +280,12 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("executed", result[0].status)
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
         self.assertEqual(20, len(orders))
-        # Every original 20% leg becomes 10%, split four ways.
+        # Every leg splits four ways, using the adjusted allocation for that step.
         prices = [
             Decimal("79000"), Decimal("79666.7"),
             Decimal("80333.3"), Decimal("81000"),
         ]
-        expected_weights = [10] * 5
+        expected_weights = [20, 25, 20, 20, 15]
         for index, weight in enumerate(expected_weights):
             leg_orders = orders[index * 4:(index + 1) * 4]
             expected_sizes = [
@@ -302,10 +302,10 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
             [str(weight) for weight in expected_weights],
             [leg["weight_pct"] for leg in signal["entries"]],
         )
-        self.assertEqual("50", signal["allocation_pct"])
-        self.assertEqual("480", signal["planned_margin"])
+        self.assertEqual("100", signal["allocation_pct"])
+        self.assertEqual("960", signal["planned_margin"])
         self.assertTrue(any(
-            "execution_weights={1: '10', 2: '10', 3: '10', 4: '10', 5: '10'}" in log
+            "execution_weights={1: '20', 2: '25', 3: '20', 4: '20', 5: '15'}" in log
             for log in captured.output
         ))
         # The parser's result must remain the original message, not the override.
@@ -314,7 +314,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
             [leg.weight_pct for leg in actions[0].entries],
         )
 
-    async def test_dry_run_stores_the_same_halved_execution_weights(self):
+    async def test_dry_run_stores_the_same_custom_execution_weights(self):
         executor = ActionExecutor(
             self.gate, self.state, replace(self.executor.config, live_trading=False)
         )
@@ -324,11 +324,11 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("dry-run", result[0].status)
         self.assertEqual([], self.gate.calls)
         self.assertEqual(
-            ["10"] * 5,
+            ["20", "25", "20", "20", "15"],
             [leg["weight_pct"] for leg in self.state.get_signal(2000)["entries"]],
         )
 
-    async def test_half_weights_apply_to_btc_eth_long_and_short(self):
+    async def test_custom_weights_apply_to_btc_eth_long_and_short(self):
         original = self.five_leg_actions()[0]
         for symbol in ("BTCUSDT", "ETHUSDT"):
             for side in (Side.LONG, Side.SHORT):
@@ -336,13 +336,13 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                     action = replace(original, symbols=(symbol,), side=side)
                     effective = _execution_entry_plan(action)
                     self.assertEqual(
-                        [Decimal(weight) for weight in (10, 10, 10, 10, 10)],
+                        [Decimal(weight) for weight in (20, 25, 20, 20, 15)],
                         [leg.weight_pct for leg in effective.entries],
                     )
                     self.assertEqual(action.symbols, effective.symbols)
                     self.assertEqual(action.side, effective.side)
 
-    async def test_all_counts_and_unequal_weights_are_halved(self):
+    async def test_other_counts_or_unequal_weights_are_unchanged(self):
         original = self.five_leg_actions()[0]
         variants = [
             replace(original, entries=original.entries[:4]),
@@ -360,17 +360,17 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         ]
         for action in variants:
             with self.subTest(entries=action.entries):
-                self.assertEqual([leg.weight_pct / 2 for leg in action.entries],
-                                 [leg.weight_pct for leg in _execution_entry_plan(action).entries])
+                self.assertIs(action, _execution_entry_plan(action))
 
-    async def test_half_weights_preserve_step_number_and_message_order(self):
+    async def test_custom_weights_follow_step_number_not_message_order(self):
         original = self.five_leg_actions()[0]
         reversed_action = replace(original, entries=tuple(reversed(original.entries)))
 
         effective = _execution_entry_plan(reversed_action)
 
         self.assertEqual(
-            {i: Decimal("10") for i in range(1, 6)},
+            {1: Decimal("20"), 2: Decimal("25"), 3: Decimal("20"),
+             4: Decimal("20"), 5: Decimal("15")},
             {leg.step: leg.weight_pct for leg in effective.entries},
         )
 
@@ -396,7 +396,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(expected_prices, [order["price"] for order in orders[:4]])
                     multiplier = Decimal("0.0001") if symbol == "BTCUSDT" else Decimal("0.01")
                     for order in orders[:4]:
-                        expected = int(Decimal("240") / (order["price"] * multiplier))
+                        expected = int(Decimal("480") / (order["price"] * multiplier))
                         self.assertEqual(expected if side is Side.LONG else -expected, order["size"])
                     state.close()
 
@@ -404,10 +404,12 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         original = self.five_leg_actions()[0]
         await self.executor.execute_many((original,))
         prior_hash = self.state.get_signal(original.signal_id)["plan_hash"]
-        edited = replace(original, entries=tuple(replace(leg) for leg in original.entries))
+        edited = replace(original, entries=tuple(
+            replace(leg, weight_pct=Decimal(weight))
+            for leg, weight in zip(original.entries, (20, 25, 20, 20, 15))
+        ))
         self.gate.calls.clear()
-        with patch.object(self.state, "is_recent_action", return_value=False):
-            result = await self.executor.execute_many((edited,))
+        result = await self.executor.execute_many((edited,))
         self.assertEqual("unchanged", result[0].status)
         self.assertEqual([], self.gate.calls)
         self.assertEqual(prior_hash, self.state.get_signal(original.signal_id)["plan_hash"])
@@ -423,14 +425,14 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(4, len(first_step_orders))
         self.assertEqual([Decimal("79000"), Decimal("79666.7"), Decimal("80333.3"), Decimal("81000")],
                          [order["price"] for order in first_step_orders])
-        self.assertEqual([30, 30, 29, 29], [order["size"] for order in first_step_orders])
+        self.assertEqual([60, 60, 59, 59], [order["size"] for order in first_step_orders])
 
     async def test_every_leg_follows_other_grid_count(self):
         executor = ActionExecutor(self.gate, self.state, replace(self.executor.config, grid_points=3))
         await executor.execute_many(self.five_leg_actions())
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
         self.assertEqual(15, len(orders))
-        for index, weight in enumerate((10, 10, 10, 10, 10)):
+        for index, weight in enumerate((20, 25, 20, 20, 15)):
             leg_orders = orders[index * 3:(index + 1) * 3]
             self.assertEqual([Decimal("79000"), Decimal("80000"), Decimal("81000")],
                              [order["price"] for order in leg_orders])
@@ -449,7 +451,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
         self.assertEqual(5, len(orders))
         self.assertEqual([Decimal("80000")] * 5, [order["price"] for order in orders])
-        self.assertEqual([120] * 5, [order["size"] for order in orders])
+        self.assertEqual([240, 300, 240, 240, 180], [order["size"] for order in orders])
 
     async def test_twenty_point_grid_is_uniform_for_every_leg_and_side(self):
         original = self.five_leg_actions()[0]
@@ -466,7 +468,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("executed", result[0].status)
                 orders = [data for name, data in gate.calls if name == "create_futures_order"]
                 self.assertEqual(100, len(orders))
-                for leg_index, weight in enumerate((10, 10, 10, 10, 10)):
+                for leg_index, weight in enumerate((20, 25, 20, 20, 15)):
                     leg_orders = orders[leg_index * 20:(leg_index + 1) * 20]
                     self.assertEqual(Decimal("79000"), leg_orders[0]["price"])
                     self.assertEqual(Decimal("81000"), leg_orders[-1]["price"])
@@ -477,7 +479,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                                        / (order["price"] * Decimal("0.0001")))
                         self.assertEqual(expected if side is Side.LONG else -expected, order["size"])
                 self.assertTrue(any("entry sizing" in line for line in logs.output))
-                self.assertEqual(["10"] * 5,
+                self.assertEqual(["20", "25", "20", "20", "15"],
                                  [leg["weight_pct"] for leg in state.get_signal(2000)["entries"]])
                 state.close()
 
@@ -495,7 +497,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
                     orders = [data for name, data in gate.calls if name == "create_futures_order"]
                     self.assertEqual(5 * count, len(orders))
                     prices = [Decimal("80000")] if count == 1 else [Decimal("79000"), Decimal("81000")]
-                    for leg_index, weight in enumerate((10, 10, 10, 10, 10)):
+                    for leg_index, weight in enumerate((20, 25, 20, 20, 15)):
                         leg_orders = orders[leg_index * count:(leg_index + 1) * count]
                         self.assertEqual(prices, [order["price"] for order in leg_orders])
                         for order in leg_orders:
@@ -520,7 +522,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
         self.assertEqual(25, len(orders))
         self.assertEqual(Decimal("81000"), orders[4]["price"])
-        self.assertEqual(int(Decimal('960') * Decimal('.1') * 10 / 5 / Decimal('8.1')), orders[4]['size'])
+        self.assertEqual(int(Decimal('960') * Decimal('.2') * 10 / 5 / Decimal('8.1')), orders[4]['size'])
 
     async def test_real_eth_message_is_skipped_and_preserves_btc_entry(self):
         await self.executor.execute_many(parse_record(MESSAGES[481]))
@@ -565,7 +567,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_real_entry_is_rejected_when_four_percent_reserve_would_be_used(self):
-        self.gate.account["available"] = "279.99"
+        self.gate.account["available"] = "519.99"
 
         with self.assertRaises(ExecutionRejected):
             await self.executor.execute_many(parse_record(MESSAGES[41]))
@@ -574,9 +576,7 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], orders)
 
     async def test_real_concurrent_plans_cannot_exceed_shared_capital(self):
-        # An existing deployment may still reserve the full original allocation.
-        with patch('live.action_executor._execution_entry_plan', side_effect=lambda raw: raw):
-            await self.executor.execute_many(parse_record(MESSAGES[1068]))
+        await self.executor.execute_many(parse_record(MESSAGES[1068]))
 
         with self.assertRaises(ExecutionRejected):
             await self.executor.execute_many((replace(
@@ -735,4 +735,3 @@ class LiveActionExecutorTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
