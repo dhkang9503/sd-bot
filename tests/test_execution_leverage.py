@@ -6,7 +6,7 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
-from live.action_executor import ActionExecutor, ExecutionConfig, ExecutionRejected, _execution_entry_plan
+from live.action_executor import ActionExecutor, ExecutionConfig, ExecutionRejected
 from live.gateio_client import ContractSpec
 from live.recovery import recover_startup_message
 from live.state_store import StateStore
@@ -48,11 +48,11 @@ class ExecutionLeverageTests(unittest.IsolatedAsyncioTestCase):
                     saved = state.get_signal(1000)
                     self.assertEqual(10, saved['leverage'])
                     self.assertEqual(10, saved['source_leverage'])
-                    self.assertEqual(Decimal('388'), Decimal(saved['planned_margin']))
+                    self.assertEqual(Decimal('194'), Decimal(saved['planned_margin']))
                     orders = [x for n, x in gate.calls if n == 'create_futures_order']
                     multiplier = Decimal('.0001') if symbol == 'BTCUSDT' else Decimal('.01')
                     for order in orders:
-                        expected = int(Decimal('970')*Decimal('.2')*10/20/(order['price']*multiplier))
+                        expected = int(Decimal('970')*Decimal('.1')*10/20/(order['price']*multiplier))
                         self.assertEqual(expected if side is Side.LONG else -expected, order['size'])
 
     async def test_other_message_leverages_are_unchanged(self):
@@ -88,11 +88,11 @@ class ExecutionLeverageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(10, saved['leverage'])
         self.assertEqual(10, saved['source_leverage'])
         for order in self.calls('create_futures_order'):
-            expected = int(Decimal('970')*Decimal('.2')*10/20/(order['price']*Decimal('.0001')))
+            expected = int(Decimal('970')*Decimal('.1')*10/20/(order['price']*Decimal('.0001')))
             self.assertEqual(expected, order['size'])
 
     async def test_old_active_ten_plan_keeps_ten_on_price_edit(self):
-        self.state.upsert_signal(_execution_entry_plan(self.entry), 'legacy', account_total='1000',
+        self.state.upsert_signal(self.entry, 'legacy', account_total='1000',
                                  sizing_capital='970', planned_margin='388',
                                  entry_policy={'grid_points':20,'first_order_weight_pct':'5'})
         for step,price,size in [(1,81000,10),(2,79000,20)]:
@@ -108,7 +108,7 @@ class ExecutionLeverageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(10,self.state.get_signal(1000)['leverage'])
         self.assertEqual(20,len(self.calls('create_futures_order')))
         for order in self.calls('create_futures_order'):
-            expected=int(Decimal('970')*Decimal('.2')*10/20/(order['price']*Decimal('.0001')))
+            expected=int(Decimal('970')*Decimal('.1')*10/20/(order['price']*Decimal('.0001')))
             self.assertEqual(expected,order['size'])
 
     async def test_recovery_original_ten_reuses_stored_ten_signal_id(self):
@@ -143,3 +143,4 @@ class ExecutionLeverageTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__=='__main__':
     unittest.main()
+

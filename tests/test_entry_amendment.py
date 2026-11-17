@@ -90,10 +90,10 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
         edit = self.modified(2, weights={2: "20"})
         await self.executor.execute_many((edit,))
         for order in self.calls("create_futures_order"):
-            expected = int(Decimal("960") * Decimal("0.20") * 10 / 4
+            expected = int(Decimal("960") * Decimal("0.10") * 10 / 4
                            / (order["price"] * Decimal("0.0001")))
             self.assertEqual(expected, order["size"])
-        self.assertEqual("95", self.state.get_signal(2000)["allocation_pct"])
+        self.assertEqual("47.5", self.state.get_signal(2000)["allocation_pct"])
         self.gate.calls.clear()
         with patch.object(self.state, "is_recent_action", return_value=False):
             result = await self.executor.execute_many((edit,))
@@ -104,7 +104,7 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
     async def test_overallocation_does_not_cancel_existing_orders(self):
         await self.start()
         self.fill_first()
-        with self.assertRaisesRegex(ExecutionRejected, "shared capital"):
+        with self.assertRaisesRegex(ExecutionRejected, "entry weights exceed 100%"):
             await self.executor.execute_many((self.modified(2, weights={2: "30"}),))
         self.assertEqual([], self.calls("cancel_futures_order"))
         self.assertEqual({}, self.state.entry_amendments())
@@ -122,7 +122,7 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
         orders = self.state.open_orders(signal_id=1480, kinds=("ENTRY",))
         first_ids = [o["gate_order_id"] for o in orders if o["step"] == 1]
         self.gate.fill_order(first_ids[0])
-        self.gate.account["available"] = "760"
+        self.gate.account["available"] = "145"
         # Simulate Gate actually releasing/reserving margin on DELETE/POST.
         cancel, create = self.gate.cancel_futures_order, self.gate.create_futures_order
         timeline = []
@@ -140,7 +140,7 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
             timeline.append("create")
             return result
         self.gate.cancel_futures_order, self.gate.create_futures_order = release, reserve
-        updated = text + "\n5차매수 73200~75100 비중20%"
+        updated = text.replace("79200~80600", "79100~80500") + "\n5차매수 73200~75100 비중20%"
         recovery = Path(self.temp.name) / "recover_msg.txt"
         recovery.write_text(updated)
         self.gate.calls.clear()
@@ -152,8 +152,9 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(40, timeline.count("create"))
         self.assertEqual(set(first_ids), {o["gate_order_id"] for o in restarted.state.entry_orders(1480) if o["step"] == 1})
         weights = {leg["step"]: Decimal(leg["weight_pct"]) for leg in restarted.state.get_signal(1480)["entries"]}
-        self.assertLess(weights[2], 25)
-        self.assertLess(weights[5], 15)
+        self.assertEqual(Decimal('10'), weights[1])
+        self.assertLess(weights[2], 10)
+        self.assertLess(weights[5], 10)
         self.assertGreaterEqual(Decimal(self.gate.account["available"]), Decimal("104.59738346855802"))
         self.assertEqual({}, restarted.state.entry_amendments())
         # Repeated recovery must not resize or duplicate the accepted plan.
@@ -178,7 +179,7 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(4, len(self.calls("create_futures_order")))
         self.assertEqual({}, restarted.state.entry_amendments())
 
-    async def test_reallocation_at_100_percent_reduces_before_increasing(self):
+    async def test_half_weight_reallocation_reduces_before_increasing(self):
         await self.start()
         self.fill_first()
         second_ids = {row["gate_order_id"] for row in self.rows(2)}
@@ -187,7 +188,7 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
         cancelled = [call["order_id"] for call in self.calls("cancel_futures_order")]
         self.assertEqual(third_ids, set(cancelled[:4]))
         self.assertEqual(second_ids, set(cancelled[4:]))
-        self.assertEqual("100", self.state.get_signal(2000)["allocation_pct"])
+        self.assertEqual(Decimal("50"), Decimal(self.state.get_signal(2000)["allocation_pct"]))
 
     async def test_cancel_race_restores_only_remaining_quantity_at_original_prices(self):
         await self.start()
@@ -212,7 +213,7 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("78000", self.state.get_signal(2000)["entries"][1]["low"])
         self.assertEqual(4, len(self.rows(2, opened=True)))
 
-    async def test_racing_reduction_cannot_make_later_increase_exceed_100_percent(self):
+    async def test_racing_reduction_preserves_filled_leg_without_scaling_again(self):
         await self.start()
         self.fill_first()
         cancel = self.gate.cancel_futures_order
@@ -228,8 +229,10 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
         self.gate.cancel_futures_order = race
         second_ids = [row["gate_order_id"] for row in self.rows(2)]
         await self.executor.execute_many((self.modified(2, 3, weights={2: "30", 3: "15"}),))
-        self.assertEqual(second_ids, [row["gate_order_id"] for row in self.rows(2)])
-        self.assertEqual("100", self.state.get_signal(2000)["allocation_pct"])
+        self.assertTrue(all(order_id not in second_ids for order_id in
+                            [row['gate_order_id'] for row in self.rows(2, opened=True)]))
+        self.assertEqual(Decimal("52.5"), Decimal(self.state.get_signal(2000)["allocation_pct"]))
+        self.assertEqual("10", self.state.get_signal(2000)["entries"][2]["weight_pct"])
 
     async def test_failed_submission_resumes_after_restart_without_duplicate_orders(self):
         await self.start()
@@ -441,9 +444,9 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
     async def test_ignored_filled_weight_is_not_used_for_effective_budget(self):
         await self.start()
         self.fill_first()
-        await self.executor.execute_many((self.modified(1, 2, weights={1: "30", 2: "20"}),))
-        self.assertEqual("95", self.state.get_signal(2000)["allocation_pct"])
-        self.assertEqual("20", self.state.get_signal(2000)["entries"][0]["weight_pct"])
+        await self.executor.execute_many((self.modified(1, 2, weights={1: "30", 2: "15"}),))
+        self.assertEqual(Decimal("45"), Decimal(self.state.get_signal(2000)["allocation_pct"]))
+        self.assertEqual("10", self.state.get_signal(2000)["entries"][0]["weight_pct"])
 
     async def test_unfilled_leg_removal_and_new_leg_only_touch_relevant_orders(self):
         await self.start()
@@ -454,7 +457,7 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([1, 3, 4, 5, 6], [leg["step"] for leg in self.state.get_signal(2000)["entries"]])
         self.assertEqual(4, len(self.calls("cancel_futures_order")))
         self.assertEqual(4, len(self.calls("create_futures_order")))
-        self.assertEqual("95", self.state.get_signal(2000)["allocation_pct"])
+        self.assertEqual("47.5", self.state.get_signal(2000)["allocation_pct"])
 
     async def test_unfilled_entry_protection_edit_retains_existing_behavior(self):
         await self.start()
@@ -542,3 +545,4 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

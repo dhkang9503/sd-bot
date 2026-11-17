@@ -113,7 +113,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         saved = self.state.active_signals()[0]
         self.assertEqual(1480, saved["signal_id"])
         # Execute the requested recovery file, not the historical message's weights/TP.
-        self.assertEqual(["20", "25", "20", "20", "15"], [leg["weight_pct"] for leg in saved["entries"]])
+        self.assertEqual(["10"] * 5, [leg["weight_pct"] for leg in saved["entries"]])
         self.assertIsNone(saved["take_profit"])
 
     async def test_active_negative_recovery_rebinds_without_duplicate_orders_and_survives_restart(self):
@@ -218,7 +218,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         parser.assert_not_called()
         self.assertEqual([], self.gate.calls)
 
-    async def test_exact_pasted_message_places_grid_with_custom_weights_and_deletes_file(self):
+    async def test_exact_pasted_message_places_grid_with_half_weights_and_deletes_file(self):
         self.write_message()
         await recover_startup_message(self.path, self.executor)
 
@@ -233,9 +233,9 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Decimal("79600"), orders[-1]["price"])
         signal = self.state.active_signals()[0]
         self.assertLess(signal["signal_id"], 0)
-        self.assertEqual(["20", "25", "20", "20", "15"],
+        self.assertEqual(["10"] * 5,
                          [leg["weight_pct"] for leg in signal["entries"]])
-        for index, weight in enumerate((20, 25, 20, 20, 15)):
+        for index, weight in enumerate((10, 10, 10, 10, 10)):
             leg_orders = orders[index * 4:(index + 1) * 4]
             point_count = 4
             for order in leg_orders:
@@ -260,7 +260,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
         self.assertEqual(100, len(orders))
         self.assertEqual(Decimal("86500"), orders[19]["price"])
-        self.assertEqual(11, orders[19]["size"])
+        self.assertEqual(5, orders[19]["size"])
         self.assertTrue(all(order["signal_id"] == 1245 for order in self.state.open_orders()))
 
     async def test_externally_closed_previous_signal_is_reconciled_before_recovery(self):
