@@ -14,11 +14,12 @@ from typing import Any, Protocol
 from .exchange import ContractSpec, ExchangeError
 from .state_store import StateStore, action_json
 from .entry_amendment import EntryAmender, entry_policy
-from .market_exit import MarketExiter
+from .market_exit import MarketExiter, PARTIAL_PROFIT_GUARD_SKIPPED
 from .entry_submission import EntrySubmission
 from .trigger_submission import TriggerSubmission
 from .logging_setup import event, job_context
 from .profit_transfer import ProfitTransfer
+from .net_breakeven import net_exit_price
 from .trading_message_parser import (
     Action,
     ActionType,
@@ -209,16 +210,23 @@ class ActionExecutor:
         async with self._lock:
             reconciled = False
             completed_actions: set[str] = set()
+            skipped_stops: set[Action] = set()
             for index, action in enumerate(actions):
+                if action in skipped_stops:
+                    results.append(ExecutionResult(action.type, 'ignored', 'partial exit skipped by profit guard'))
+                    continue
                 # A market exit must not wait for listing every open grid order.
                 if (self.config.live_trading and not reconciled and action.type not in {
                     ActionType.NOOP, ActionType.REVIEW_REQUIRED, ActionType.CLOSE_MARKET,
                 }):
                     await self._reconcile_exchange_state()
                     reconciled = True
-                results.append(await self._execute_locked(
+                result = await self._execute_locked(
                     action, restore_entry=restore_entry, following_actions=actions[index + 1:],
-                ))
+                )
+                results.append(result)
+                if result.status == 'profit_guard_skipped':
+                    skipped_stops.update(self._paired_breakeven_stops(action, actions[index + 1:]))
                 completed_actions.add(hashlib.sha256(action_json(action).encode()).hexdigest())
             for fingerprint, journal in self.state.market_exits().items():
                 followups = {hashlib.sha256(
@@ -396,10 +404,33 @@ class ActionExecutor:
         else:  # pragma: no cover - protects future enum additions
             raise ExecutionRejected(f"unsupported action type: {action.type}")
 
+        if result.status == 'profit_guard_skipped':
+            # Record the dependent stop first so a retry cannot apply it alone.
+            for stop in self._paired_breakeven_stops(action, following_actions):
+                digest = hashlib.sha256(action_json(stop).encode()).hexdigest()
+                self.state.remember_action(digest)
+                if job_context.get():
+                    self.state.complete_operation(f'{job_context.get()}:{digest}')
         self.state.remember_action(fingerprint)
         if operation:
             self.state.complete_operation(operation)
         return result
+
+    @staticmethod
+    def _paired_breakeven_stops(action: Action, following: tuple[Action, ...]) -> tuple[Action, ...]:
+        return tuple(stop for stop in following if stop.type is ActionType.SET_STOP
+                     and stop.price_mode is PriceMode.BREAKEVEN and stop.target == action.target
+                     and stop.signal_id == action.signal_id and stop.symbols == action.symbols)
+
+    async def net_exit_snapshot(self, symbol: str, position: dict[str, Any], *, include_realized: bool):
+        spec, fee, quote = await asyncio.gather(
+            self.gateway.get_contract(symbol), self.gateway.get_close_taker_rate(symbol),
+            self.gateway.get_close_quote(symbol, long=_decimal_field(position, 'size') > 0),
+        )
+        level = net_exit_price(position, spec, fee, include_realized=include_realized)
+        if not quote.is_finite() or quote <= 0 or level <= 0:
+            raise ValueError('no valid net exit price or executable quote')
+        return level, quote, fee
 
     async def _upsert_entry(self, action: Action, *, restore_entry: bool = False) -> ExecutionResult:
         if (
@@ -641,6 +672,8 @@ class ActionExecutor:
         exiter = MarketExiter(self)
         fingerprint, journal, recovering = await exiter.prepare(action, symbols, following_actions)
         detail = await exiter.run(fingerprint, journal, recovering=recovering)
+        if detail == PARTIAL_PROFIT_GUARD_SKIPPED:
+            return ExecutionResult(action.type, 'profit_guard_skipped', detail)
         if journal['targets'] and all(t.get('duplicate') for t in journal['targets']):
             return ExecutionResult(action.type, 'duplicate', 'half/breakeven already reduced this entry')
         status = 'executed' if journal['cancelled'] or any(t['can_close'] for t in journal['targets']) else 'ignored'
@@ -665,6 +698,7 @@ class ActionExecutor:
 
         kind = "STOP" if action.type is ActionType.SET_STOP else "TP"
         placed = 0
+        skipped_breakeven = False
         for symbol in symbols:
             key = hashlib.sha256((str(job_context.get()) + action_json(action) + symbol).encode()).hexdigest()
             if self.state.operation_completed('trigger:' + key):
@@ -679,6 +713,8 @@ class ActionExecutor:
                 if pending:
                     self.state.save_trigger_submission(key, None)
                 continue
+            fee_aware = (action.price_mode is PriceMode.BREAKEVEN
+                         and hasattr(self.gateway, 'get_close_taker_rate'))
             trigger_price = (
                 _decimal_field(position, "entry_price")
                 if action.price_mode is PriceMode.BREAKEVEN
@@ -703,6 +739,28 @@ class ActionExecutor:
 
             active = self.state.active_signal_for_symbol(symbol)
             signal_id = action.signal_id or (active['signal_id'] if active else None)
+            if fee_aware:
+                # A previously accepted/uncertain trigger must be discovered
+                # before considering a replacement, including after restart.
+                if pending and pending['phase'] == 'submitting':
+                    await TriggerSubmission(self).resume(key, pending)
+                    placed += 1
+                    continue
+                trigger_price, quote, fee = await self.net_exit_snapshot(symbol, position, include_realized=True)
+                profitable_side = (min(mark_price, quote) > trigger_price if size > 0
+                                   else max(mark_price, quote) < trigger_price)
+                if not profitable_side:
+                    if pending and pending['phase'] == 'planned':
+                        self.state.save_trigger_submission(key, None)
+                    event('BREAKEVEN_STOP_SKIPPED', message_id=action.source_message_id, symbol=symbol,
+                          trigger_price=str(trigger_price), mark_price=str(mark_price), quote=str(quote),
+                          reason='net_breakeven_not_on_stop_side')
+                    skipped_breakeven = True
+                    continue
+                rule = 2 if size > 0 else 1
+                event('NET_BREAKEVEN_STOP_PRICED', message_id=action.source_message_id, symbol=symbol,
+                      trigger_price=str(trigger_price), mark_price=str(mark_price), quote=str(quote),
+                      quantity=str(size), realized_pnl=str(position['realised_pnl']), taker_fee=str(fee), rule=rule)
             entry_field = (action.reason.removeprefix('ENTRY_PROTECTION_').lower()
                            if action.reason and action.reason.startswith('ENTRY_PROTECTION_') else None)
             if entry_field and kind == 'STOP':
@@ -721,6 +779,8 @@ class ActionExecutor:
                             continue
                         if old['phase'] == 'planned':
                             old.update(position_size=str(size), trigger_price=str(trigger_price), rule=rule)
+                            if fee_aware:
+                                old['replace_after_acceptance'] = True
                         await TriggerSubmission(self).resume(old_key, old)
                         if same_price:
                             placed += 1
@@ -767,11 +827,15 @@ class ActionExecutor:
                     'position_size': str(size), 'trigger_price': str(trigger_price),
                     'fraction': str(action.fraction or Decimal('1')), 'rule': rule, 'kind': kind,
                     'text': 't-sdt' + key[:23], 'phase': 'planned', 'replace_existing': True}
+                if fee_aware:
+                    pending['replace_after_acceptance'] = True
                 if entry_field:
                     pending.update(entry_field=entry_field, entry_value=str(action.price))
                 self.state.save_trigger_submission(key, pending)
             await TriggerSubmission(self).resume(key, pending)
             placed += 1
+        if skipped_breakeven and not placed:
+            return ExecutionResult(action.type, 'ignored', 'net breakeven is not on the protective side')
         return ExecutionResult(action.type, "executed", f"placed {placed} {kind} orders")
 
     async def _resolve_symbols(
@@ -812,6 +876,7 @@ class ActionExecutor:
         symbols: tuple[str, ...],
         kinds: tuple[str, ...],
         errors: list[Exception] | None = None,
+        exclude_order_id: str | None = None,
     ) -> int:
         orders = self.state.open_orders(
             signal_id=signal_id, symbols=symbols or None, kinds=kinds
@@ -819,6 +884,8 @@ class ActionExecutor:
         cancelled = 0
         for order in orders:
             gate_order_id = order["gate_order_id"]
+            if exclude_order_id is not None and gate_order_id == exclude_order_id:
+                continue
             if gate_order_id:
                 try:
                     if order["kind"] in {"STOP", "TP"}:

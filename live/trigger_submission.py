@@ -27,7 +27,7 @@ class TriggerSubmission:
                 event('TRIGGER_PRICE_NORMALIZED', symbol=output['symbol'],
                       signal_id=output['signal_id'], raw_price=str(raw),
                       price=str(price), price_step=str(step))
-            if output.get('replace_existing'):
+            if output.get('replace_existing') and not output.get('replace_after_acceptance'):
                 await self.executor._cancel_stored_orders(signal_id=output['signal_id'],
                     symbols=(output['symbol'],), kinds=(output['kind'],))
             output['trigger_price'] = str(price)
@@ -45,8 +45,12 @@ class TriggerSubmission:
                     output['phase'] = 'planned'
                     self.state.save_trigger_submission(key, output)
                 raise
+        order_id = str(snapshot.get('id_string') or snapshot['id'])
+        if output.get('replace_after_acceptance'):
+            await self.executor._cancel_stored_orders(signal_id=output['signal_id'],
+                symbols=(output['symbol'],), kinds=(output['kind'],), exclude_order_id=order_id)
         self.state.add_order(output['text'][2:], output['signal_id'], output['symbol'], output['kind'],
-                             snapshot.get('id_string') or snapshot['id'],
+                             order_id,
                              trigger_price=output['trigger_price'], position_size=output['position_size'],
                              fraction=output['fraction'], rule=output['rule'],
                              close_position=output['kind'] == 'STOP' and Decimal(output['fraction']) >= 1)

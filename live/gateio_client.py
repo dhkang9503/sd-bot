@@ -230,6 +230,18 @@ class GateIOClient:
         )
         return dict(data)
 
+    async def get_close_taker_rate(self, symbol: str) -> Decimal:
+        contract = gate_contract(symbol)
+        rates = await self._request('GET', f'/futures/{self.settle}/fee',
+                                    params={'contract': contract}, private=True)
+        return Decimal(str(rates[contract]['taker_fee']))
+
+    async def get_close_quote(self, symbol: str, *, long: bool) -> Decimal:
+        contract = gate_contract(symbol)
+        book = await self._request('GET', f'/futures/{self.settle}/order_book',
+                                   params={'contract': contract, 'limit': 1})
+        return Decimal(str(book['bids' if long else 'asks'][0]['p']))
+
     async def get_closed_positions(self, symbol: str, since: float) -> list[dict[str, Any]]:
         rows, offset = [], 0
         while True:
@@ -460,9 +472,21 @@ class GateIOClient:
 
     async def cancel_price_order(self, order_id: str) -> Any:
         self._require_live()
-        return await self._request(
-            "DELETE",
-            f"/futures/{self.settle}/price_orders/{order_id}",
-            private=True,
-        )
+        path = f'/futures/{self.settle}/price_orders/{order_id}'
+        try:
+            return await self._request('DELETE', path, private=True)
+        except GateIOError as exc:
+            if exc.label != 'AUTO_ORDER_NOT_FOUND':
+                raise
+            try:
+                order = await self._request('GET', path, private=True)
+            except GateIOError:
+                # Missing history is not positive confirmation that this
+                # trigger is terminal. Preserve the original cancellation error.
+                raise exc from None
+            if (not isinstance(order, dict) or order.get('status') != 'finished'
+                    or str(order.get('id_string') or order.get('id')) != order_id):
+                raise
+            event('GATE_TRIGGER_ALREADY_FINISHED', order_id=order_id, finish_as=order.get('finish_as'))
+            return order
 

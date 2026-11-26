@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from .action_executor import ActionExecutor
 
 LOGGER = logging.getLogger(__name__)
+PARTIAL_PROFIT_GUARD_SKIPPED = 'partial exit skipped by profit guard'
 
 
 def is_half_breakeven(action: Action, following: tuple[Action, ...]) -> bool:
@@ -225,6 +226,44 @@ class MarketExiter:
 
     async def run(self, fingerprint: str, journal: dict[str, Any], *, recovering: bool = False) -> str:
         errors: list[Exception] = []
+        partial = Decimal(journal['fraction']) < 1
+        fee_aware = hasattr(self.gateway, 'get_close_taker_rate')
+        targets = journal['targets']
+        if partial and fee_aware and not any(t['attempts'] or t['done'] or t['remaining'] == '0'
+                                             for t in targets if t['can_close']):
+            # Guard a new partial before disabling edits, cancelling grids or
+            # replacing stops. Never reinterpret an uncertain market POST.
+            for target in targets:
+                if not self.current_target(target):
+                    continue
+                symbol = target['symbol']
+                position = await self.gateway.get_position(symbol)
+                size = Decimal(str(position['size']))
+                if not size:
+                    continue
+                level, quote, fee = await self.executor.net_exit_snapshot(symbol, position, include_realized=False)
+                profitable = quote > level if size > 0 else quote < level
+                if not profitable or abs(size) < 2:
+                    event('PARTIAL_EXIT_PROFIT_GUARD_SKIPPED', message_id=journal['message_id'],
+                          symbol=symbol, size=str(size), quote=str(quote), taker_fee=str(fee),
+                          net_exit_price=str(level), reason='no_profitable_partial_quote_or_size')
+                    # All targets are still untouched. A skipped instruction
+                    # must not turn into a deferred market exit on restart.
+                    if recovering and journal.get('operation_key'):
+                        for record in journal['followups']:
+                            digest = hashlib.sha256(json.dumps(record, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                            self.state.complete_operation(f"{journal['job_id']}:{digest}")
+                        self.state.complete_operation(journal['operation_key'])
+                    self.state.save_market_exit(fingerprint, None)
+                    return PARTIAL_PROFIT_GUARD_SKIPPED
+        keep_protection = partial and fee_aware and any(
+            action.get('price_mode') == PriceMode.BREAKEVEN.value for action in journal['followups']
+        )
+        cleanup_kinds = ('ENTRY',) if keep_protection else ('ENTRY', 'STOP', 'TP')
+        # An attempted full-exit escalation reuses the partial journal. Never
+        # apply partial guards/cleanup exemptions to a zero remainder target.
+        if any(t['remaining'] == '0' for t in targets if t['can_close'] and not t['done']):
+            cleanup_kinds = ('ENTRY', 'STOP', 'TP')
         # All target symbols get their first market reduction before any grid
         # cancellation or amendment order lookup is attempted.
         for target in journal["targets"]:
@@ -245,16 +284,17 @@ class MarketExiter:
                 try:
                     await EntryAmender(self.executor).abandon(signal_id)
                     await EntrySubmission(self.executor).abandon(signal_id)
-                    await TriggerSubmission(self.executor).abandon(signal_id, target["symbol"])
+                    if cleanup_kinds != ('ENTRY',):
+                        await TriggerSubmission(self.executor).abandon(signal_id, target["symbol"])
                 except Exception as exc:
                     errors.append(exc)
                     LOGGER.exception("exit amendment cleanup failed signal=%s", signal_id)
             journal["cancelled"] += await self.executor._cancel_stored_orders(
                 signal_id=target["signal_id"], symbols=(target["symbol"],),
-                kinds=("ENTRY", "STOP", "TP"), errors=errors,
+                kinds=cleanup_kinds, errors=errors,
             )
             cleanup_attached = getattr(self.gateway, 'cancel_attached_protection', None)
-            if cleanup_attached is not None:
+            if cleanup_attached is not None and cleanup_kinds != ('ENTRY',):
                 try:
                     ids = [o['local_id'] for sid in target['signal_ids'] for o in self.state.entry_orders(sid)]
                     await cleanup_attached(target['symbol'], ids)
@@ -284,10 +324,10 @@ class MarketExiter:
                     target["superseded_markets"].remove(pending)
                     self.save(journal)
                 remaining_orders = self.state.open_orders(
-                    signal_id=target["signal_id"], symbols=(target["symbol"],), kinds=("ENTRY", "STOP", "TP"),
+                    signal_id=target["signal_id"], symbols=(target["symbol"],), kinds=cleanup_kinds,
                 )
                 pending_amendments = {**self.state.entry_amendments(), **self.state.entry_submissions()}
-                if any(t['symbol'] == target['symbol'] and (target['signal_id'] is None or t['signal_id'] == target['signal_id'])
+                if cleanup_kinds != ('ENTRY',) and any(t['symbol'] == target['symbol'] and (target['signal_id'] is None or t['signal_id'] == target['signal_id'])
                        for t in self.state.trigger_submissions().values()):
                     self.reject('uncertain protection order remains; cleanup requires review')
                 if remaining_orders or any(str(sid) in pending_amendments for sid in target["signal_ids"]):
