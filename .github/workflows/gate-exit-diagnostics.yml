@@ -1,0 +1,111 @@
+name: Read Gate exit incident diagnostics
+on:
+  push:
+    branches: [diagnostics/gate-exit-20261126]
+    paths: [.github/workflows/gate-exit-diagnostics.yml]
+  workflow_dispatch:
+    inputs:
+      scope:
+        type: choice
+        options: [current, recent, range]
+        default: current
+      minutes:
+        type: string
+        default: '30'
+      since:
+        description: 'Range start in UTC ISO format, e.g. 2026-10-17T00:00:00Z'
+        type: string
+      until:
+        description: 'Range end in UTC ISO format'
+        type: string
+      exchange:
+        type: choice
+        options: [ALL, GATE, OKX]
+        default: ALL
+      signal_id:
+        type: string
+      max_lines:
+        type: string
+        default: '5000'
+permissions:
+  contents: read
+concurrency:
+  group: bot-diagnostics
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      SSH_KEY: ${{ secrets.SSH_KEY }}
+      INPUT_SCOPE: current
+      INPUT_MINUTES: '1440'
+      INPUT_SINCE: ${{ inputs.since }}
+      INPUT_UNTIL: ${{ inputs.until }}
+      INPUT_EXCHANGE: GATE
+      INPUT_SIGNAL: ''
+      INPUT_MAX_LINES: '20000'
+    steps:
+      - name: Require private repository
+        env:
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+        run: test "$REPOSITORY_PRIVATE" = "true"
+      - uses: actions/checkout@v7
+      - name: Collect read-only diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Use the same SSH secrets and host-key setup as the deployment workflow.
+          test -n "$SSH_HOST"
+          test -n "$SSH_USER"
+          test -n "$SSH_KEY"
+          umask 077
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > "$RUNNER_TEMP/key"
+          ssh-keyscan -T 10 -H "$SSH_HOST" > "$RUNNER_TEMP/known_hosts"
+          test -s "$RUNNER_TEMP/known_hosts"
+          chmod 600 "$RUNNER_TEMP/key" "$RUNNER_TEMP/known_hosts"
+          python - <<'PY'
+          import os, shlex, subprocess
+          from pathlib import Path
+          args = ['--scope',os.environ['INPUT_SCOPE'],'--minutes',os.environ['INPUT_MINUTES'],
+                  '--since',os.environ['INPUT_SINCE'],'--until',os.environ['INPUT_UNTIL'],
+                  '--exchange',os.environ['INPUT_EXCHANGE'],'--max-lines',os.environ['INPUT_MAX_LINES']]
+          if os.environ['INPUT_SIGNAL']:
+              args += ['--signal-id',os.environ['INPUT_SIGNAL']]
+          remote = 'sudo python3 - ' + shlex.join(args)
+          cmd = ['ssh','-i',os.environ['RUNNER_TEMP']+'/key',
+                 '-o','UserKnownHostsFile='+os.environ['RUNNER_TEMP']+'/known_hosts',
+                 '-o','StrictHostKeyChecking=yes','-o','BatchMode=yes','-o','ConnectTimeout=15',
+                 os.environ['SSH_USER']+'@'+os.environ['SSH_HOST'],remote]
+          with open('deploy/collect_diagnostics.py','rb') as src, open('diagnostics.jsonl','wb') as out:
+              subprocess.run(cmd,stdin=src,stdout=out,check=True,timeout=180)
+          # Prefix every line to avoid interpreting channel text as workflow commands.
+          import json
+          printed = 0
+          for line in Path('diagnostics.jsonl').read_text().splitlines():
+              row = json.loads(line)
+              if row['kind'] == 'log':
+                  if not row['matches_filter'] or printed >= 500:
+                      continue
+                  printed += 1
+              if row['kind'] == 'state':
+                  row['open_orders'] = row.get('open_orders', [])[:5]
+                  row['entry_submissions'] = list(row.get('entry_submissions', {}))
+                  row['amendments'] = list(row.get('amendments', {}))
+                  row['market_exits'] = list(row.get('market_exits', {}))
+              print('[diagnostic] '+json.dumps(row, ensure_ascii=False))
+          print('[diagnostic] Console limited to 500 matching log events; full redacted window is in the artifact.')
+          PY
+      - name: Upload redacted diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-exit-diagnostics-${{ github.run_id }}
+          path: diagnostics.jsonl
+          retention-days: 3
+          if-no-files-found: ignore
+      - name: Remove temporary SSH key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/known_hosts"
