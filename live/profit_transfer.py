@@ -116,6 +116,30 @@ class ProfitTransfer:
         rows = await self.gateway.get_closed_positions(record['symbol'], record['started_at'])
         return self.matching_history(record, rows)
 
+    async def _refresh_closed_entry(self, amender, order):
+        try:
+            await amender.refresh(order)
+        except ExchangeError as exc:
+            check = getattr(self.gateway, 'has_entry_order_fills', None)
+            age = time.time() - order.get('created_at', 0)
+            # Only after _flat_and_clear and a confirmed position lifecycle.
+            # Never infer fills from a missing order or use an old timestamp
+            # outside the personal-trade API's history window.
+            if (not check or exc.status != 404 or exc.label != 'ORDER_NOT_FOUND'
+                    or order.get('status') != 'CANCELLED' or not order.get('fill_known')
+                    or order.get('filled_quantity') != 0 or not 0 <= age <= 90 * 86400
+                    or not order.get('size') or not order.get('price')):
+                raise
+            order_id = order['gate_order_id']
+            if await check(order['symbol'], order_id):
+                raise
+            if not self.state.observe_entry_order(order['local_id'], {
+                'id_string': order_id, 'size': order['size'], 'left': order['size'],
+                'price': order['price'], 'status': 'finished', 'finish_as': 'no_fills_confirmed',
+            }):
+                raise
+            event('GATE_CANCELLED_ENTRY_NO_FILLS_CONFIRMED', signal_id=order['signal_id'], order_id=order_id)
+
     async def _flat_and_clear(self):
         # Cross margin is account-wide: don't take collateral from another
         # supported position or from manual orders. Never cancel manual orders.
@@ -206,8 +230,9 @@ class ProfitTransfer:
             self.log('PROFIT_HISTORY_PENDING', record)
             return
         from .entry_amendment import EntryAmender
+        amender = EntryAmender(self.executor)
         for order in self.entries(record):
-            await EntryAmender(self.executor).refresh(order)
+            await self._refresh_closed_entry(amender, order)
         entries = self.entries(record)
         if not entries or any(o.get('exchange_status') != 'finished' for o in entries):
             self.log('PROFIT_FILL_AUDIT_PENDING', record)

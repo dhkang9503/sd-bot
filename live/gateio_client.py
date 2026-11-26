@@ -335,6 +335,16 @@ class GateIOClient:
             raise RuntimeError("Gate futures order response is not an object")
         return dict(data)
 
+    async def has_entry_order_fills(self, symbol: str, order_id: str) -> bool:
+        # The order lookup drops fully unfilled cancellations; personal trade
+        # history independently confirms whether the exact order ever traded.
+        rows = await self._request('GET', f'/futures/{self.settle}/my_trades',
+                                  params={'contract': gate_contract(symbol), 'order': order_id, 'limit': 1},
+                                  private=True)
+        if not isinstance(rows, list):
+            raise RuntimeError('Gate order trades response is not a list')
+        return bool(rows)
+
     async def get_open_price_orders(self, symbol: str) -> list[dict[str, Any]]:
         data = await self._request(
             "GET",

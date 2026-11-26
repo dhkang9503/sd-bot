@@ -212,6 +212,34 @@ class ProfitTransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('CLOSED', self.state.get_signal(1)['status'])
         self.assertEqual('confirmed', self.records()[0]['phase'])
 
+    async def test_gate_missing_cancelled_grid_requires_zero_fills_before_accounting(self):
+        record = await self.enter()
+        await self.fill()
+        order_id = next(iter(self.gate.open_futures_orders['BTCUSDT']))
+        cancel = self.gate.cancel_futures_order
+
+        async def cancel_with_stale_snapshot(key):
+            snapshot = await cancel(key)
+            if key == order_id:
+                self.gate.futures_order_history.pop(key)
+                return {**snapshot, 'status': 'open', 'finish_as': None}
+            return snapshot
+
+        self.gate.cancel_futures_order = cancel_with_stale_snapshot
+        self.gate.has_entry_order_fills = AsyncMock(return_value=True)
+        await self.close(record, pnl='-7.21')
+        with self.assertLogs(level='ERROR'), self.assertRaises(ExchangeError):
+            await self.executor.maintain_profit_transfers()
+        self.assertEqual('settling', self.records()[0]['phase'])
+        self.assertEqual('0', self.state.profit_transfers()['cumulative_pnl'])
+        self.gate.has_entry_order_fills.return_value = False
+        await self.settle()
+        self.gate.has_entry_order_fills.assert_awaited_with('BTCUSDT', order_id)
+        self.assertEqual(2, self.gate.has_entry_order_fills.await_count)
+        self.assertEqual('no_transfer', self.records()[0]['phase'])
+        self.assertEqual('-7.21', self.state.profit_transfers()['cumulative_pnl'])
+        self.assertEqual([], self.gate.transfers)
+
     async def test_old_opposite_and_baseline_history_cannot_be_paid(self):
         baseline = {'key': 'old', 'symbol': 'BTCUSDT', 'side': 'LONG',
                     'opened_at': str(int(self.clock + 100)), 'closed_at': str(self.clock + 100),

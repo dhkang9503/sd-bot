@@ -30,7 +30,7 @@ jobs:
       - name: Check out tested production commit
         uses: actions/checkout@v7
         with:
-          ref: 'c20856faedf839478c1ed06589b6782e62428521'
+          ref: '9e857e7314ad2bc79a0dab616620ae29e40dd5f6'
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -75,6 +75,8 @@ jobs:
           ssh deploy-target 'cd /home/ubuntu/sd-bot && .venv/bin/python -' <<'PY'
           import asyncio
           from decimal import Decimal
+          from pathlib import Path
+          import json
           from dotenv import dotenv_values
           from live.gateio_client import GateIOClient
           async def check():
@@ -89,7 +91,20 @@ jobs:
                   fee = Decimal(fees['BTC_USDT']['taker_fee'])
                   assert 0 <= fee < 1
                   assert all(Decimal(book[side][0]['p']) > 0 for side in ('asks', 'bids'))
+                  orders = json.loads(Path(env.get('TRADING_STATE_FILE') or 'live/trading_state.json').read_text())['orders']
+                  case = [o for o in orders.values() if o.get('signal_id') == 1600 and o.get('kind') == 'ENTRY']
+                  candidates = [o for o in case if o.get('status') == 'CANCELLED' and o.get('fill_known') and o.get('filled_quantity') == 0 and o.get('exchange_status') != 'finished']
+                  known = next(o for o in case if o.get('filled_quantity', 0) > 0)
+                  async def trades(order):
+                      return await api._request('GET', '/futures/usdt/my_trades',
+                          params={'contract': 'BTC_USDT', 'order': order['gate_order_id'], 'limit': 1}, private=True)
+                  known_fills = await trades(known)
+                  assert isinstance(known_fills, list) and known_fills, 'known fill lookup returned no trades'
+                  if candidates:
+                      unknown_fills = await trades(candidates[0])
+                      assert unknown_fills == [], 'cancelled-order sample has possible fills'
                   print('Gate preflight: fee and book available; BTC position open:', bool(Decimal(position['size'])))
+                  print('Gate preflight: exact-ID trade history confirmed against known fill and cancelled sample')
           asyncio.run(check())
           PY
 
