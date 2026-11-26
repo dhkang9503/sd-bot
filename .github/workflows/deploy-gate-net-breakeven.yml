@@ -1,0 +1,178 @@
+name: Deploy Gate net breakeven to EC2
+
+on:
+  push:
+    branches: [deploy/gate-net-breakeven-20261127]
+    paths: [.github/workflows/deploy-gate-net-breakeven.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-ec2
+  cancel-in-progress: true
+
+jobs:
+  test-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DEPLOY_HOST: ${{ secrets.SSH_HOST }}
+      DEPLOY_USER: ${{ secrets.SSH_USER }}
+      DEPLOY_KEY: ${{ secrets.SSH_KEY }}
+
+    steps:
+      - name: Require private repository
+        env:
+          PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
+        run: test "$PRIVATE_REPOSITORY" = true
+
+      - name: Check out tested production commit
+        uses: actions/checkout@v7
+        with:
+          ref: 'c20856faedf839478c1ed06589b6782e62428521'
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install and test
+        run: |
+          python -m pip install --requirement requirements.txt
+          python -m compileall -q live tests
+          python -m unittest discover -s tests -v
+
+      - name: Configure SSH
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_HOST"
+          test -n "$DEPLOY_USER"
+          test -n "$DEPLOY_KEY"
+
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$RUNNER_TEMP/deploy_key"
+          chmod 600 "$RUNNER_TEMP/deploy_key"
+          ssh-keyscan -T 10 -H "$DEPLOY_HOST" > "$RUNNER_TEMP/known_hosts"
+
+          cat > "$HOME/.ssh/config" <<EOF
+          Host deploy-target
+            HostName $DEPLOY_HOST
+            User $DEPLOY_USER
+            IdentityFile $RUNNER_TEMP/deploy_key
+            UserKnownHostsFile $RUNNER_TEMP/known_hosts
+            StrictHostKeyChecking yes
+            BatchMode yes
+          EOF
+          chmod 600 "$HOME/.ssh/config"
+          ssh deploy-target 'echo "SSH connection established"'
+
+      - name: Verify Gate fee and order book reads
+        run: |
+          ssh deploy-target 'cd /home/ubuntu/sd-bot && .venv/bin/python -' <<'PY'
+          import asyncio
+          from decimal import Decimal
+          from dotenv import dotenv_values
+          from live.gateio_client import GateIOClient
+          async def check():
+              env = dotenv_values('.env')
+              async with GateIOClient(api_key=env['GATE_API_KEY'], api_secret=env['GATE_API_SECRET'],
+                                      host=env.get('GATE_API_HOST', 'https://api.gateio.ws'), live_trading=False) as api:
+                  fees, book, position = await asyncio.gather(
+                      api._request('GET', '/futures/usdt/fee', params={'contract': 'BTC_USDT'}, private=True),
+                      api._request('GET', '/futures/usdt/order_book', params={'contract': 'BTC_USDT', 'limit': 1}),
+                      api.get_position('BTCUSDT'),
+                  )
+                  fee = Decimal(fees['BTC_USDT']['taker_fee'])
+                  assert 0 <= fee < 1
+                  assert all(Decimal(book[side][0]['p']) > 0 for side in ('asks', 'bids'))
+                  print('Gate preflight: fee and book available; BTC position open:', bool(Decimal(position['size'])))
+          asyncio.run(check())
+          PY
+
+      - name: Prepare EC2 deployment directory
+        run: |
+          ssh deploy-target 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          if ! command -v rsync >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y rsync
+          fi
+          mkdir -p /home/ubuntu/sd-bot
+          REMOTE
+
+      - name: Record deployment version
+        run: git rev-parse HEAD > .bot_version
+
+      - name: Preserve configured state paths
+        run: |
+          ssh deploy-target 'python3 -' < deploy/preserve_state_paths.py > "$RUNNER_TEMP/state-filters"
+
+      - name: Synchronize repository
+        run: |
+          rsync -az --delete --delete-delay --itemize-changes \
+            --filter="merge $RUNNER_TEMP/state-filters" \
+            --exclude='/.git/' \
+            --exclude='/.env' \
+            --exclude='/recover_msg.txt' \
+            --exclude='/.venv/' \
+            --exclude='*.session' \
+            --exclude='*.session-journal' \
+            --exclude='__pycache__/' \
+            --exclude='*.pyc' \
+            --exclude='/live/*.json' \
+            --exclude='/live/*.sqlite3*' \
+            --exclude='/live/.*.tmp' \
+            --exclude='/live/.trading_state.json.*.tmp' \
+            ./ deploy-target:/home/ubuntu/sd-bot/
+
+      - name: Install runtime and restart service
+        run: |
+          ssh deploy-target 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /home/ubuntu/sd-bot
+
+          if [ ! -x .venv/bin/python ]; then
+            if ! python3 -m venv .venv; then
+              sudo apt-get update
+              sudo apt-get install -y python3-venv
+              python3 -m venv .venv
+            fi
+          fi
+
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install --requirement requirements.txt
+          .venv/bin/python -m compileall -q live
+
+          sudo install -m 0644 deploy/sd-bot.service /etc/systemd/system/sd-bot.service
+          sudo systemctl daemon-reload
+          sudo systemctl enable sd-bot.service
+          sudo systemctl reset-failed sd-bot.service || true
+
+          show_service_diagnostics() {
+            sudo systemctl --no-pager --full status sd-bot.service || true
+            sudo journalctl -u sd-bot.service --no-pager -n 100 || true
+          }
+
+          if ! sudo systemctl restart sd-bot.service; then
+            show_service_diagnostics
+            exit 1
+          fi
+
+          sleep 15
+          if ! sudo systemctl is-active --quiet sd-bot.service; then
+            show_service_diagnostics
+            exit 1
+          fi
+          restarts="$(sudo systemctl show sd-bot.service --property=NRestarts --value)"
+          if [ "${restarts:-0}" -ne 0 ]; then
+            echo "sd-bot.service restarted unexpectedly: $restarts"
+            show_service_diagnostics
+            exit 1
+          fi
+
+          show_service_diagnostics
+          REMOTE
