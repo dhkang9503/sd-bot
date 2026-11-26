@@ -1,4 +1,4 @@
-name: Read Gate exit trigger history
+name: Read Gate archived entry orders
 on:
   push:
     branches: [diagnostics/gate-exit-20261126]
@@ -36,18 +36,20 @@ jobs:
           async def main():
               env = dotenv_values('.env')
               async with GateIOClient(api_key=env['GATE_API_KEY'], api_secret=env['GATE_API_SECRET'], host=env.get('GATE_API_HOST', 'https://api.gateio.ws'), live_trading=False) as client:
-                  trigger = await client._request('GET', '/futures/usdt/price_orders/2125641426963267584', private=True)
-                  print('[gate-exit-trigger] ' + json.dumps(trigger, ensure_ascii=False))
-                  tid = trigger.get('trade_id')
-                  if tid and str(tid).isdigit() and int(tid) > 0:
-                      trade = await client.get_futures_order(str(tid))
-                      allowed = ('id', 'text', 'status', 'finish_as', 'size', 'left', 'price', 'fill_price', 'create_time', 'finish_time', 'reduce_only', 'close', 'is_close')
-                      print('[gate-exit-order] ' + json.dumps({k: trade.get(k) for k in allowed}, ensure_ascii=False))
-                  closed = await client._request('GET', '/futures/usdt/position_close', params={'contract': 'BTC_USDT', 'from': 1795626000, 'to': 1795636000, 'limit': 100, 'offset': 0}, private=True)
-                  print('[gate-exit-positions] ' + json.dumps(closed, ensure_ascii=False))
-                  partial = await client.get_futures_order('t-sdx449c45f26b5cc276019eafd')
-                  allowed = ('id', 'text', 'status', 'finish_as', 'size', 'left', 'fill_price', 'create_time', 'finish_time', 'reduce_only', 'close', 'is_close')
-                  print('[gate-half-order] ' + json.dumps({k: partial.get(k) for k in allowed}, ensure_ascii=False))
+                  from pathlib import Path
+                  state_path = Path(env.get('TRADING_STATE_FILE') or 'live/trading_state.json')
+                  state = json.loads(state_path.read_text())
+                  mine = {str(o['gate_order_id']): o for o in state.get('orders', {}).values() if o.get('signal_id') == 1600 and o.get('kind') == 'ENTRY'}
+                  unknown = {k: o for k, o in mine.items() if not (o.get('fill_known') and o.get('exchange_status') == 'finished')}
+                  print('[verify] ' + json.dumps({'count': len(mine), 'unverified': len(unknown), 'known_fills': sum(int(o.get('filled_quantity') or 0) for k, o in mine.items() if k not in unknown), 'sample': {k: {f:o.get(f) for f in ('created_at','updated_at','exchange_status','status','filled_quantity','remaining_quantity','size','price')} for k,o in list(unknown.items())[:5]}}))
+                  start = min(int(o['created_at']) for o in mine.values())
+                  end = max(int(o['updated_at']) for o in mine.values())
+                  archive = {}
+                  for f,t in [(start-60,start+120),(end-120,end+120),(start-60,end+120)]:
+                      rows = await client._request('GET', '/futures/usdt/orders_timerange', params={'contract':'BTC_USDT', 'from':f, 'to':t, 'limit':100}, private=True)
+                      print('[archive] ' + json.dumps({'from':f,'to':t,'type':type(rows).__name__,'count':len(rows),'matches':len(set(unknown) & {str(o.get('id_string') or o.get('id')) for o in rows})}))
+                      archive.update({str(o.get('id_string') or o.get('id')): o for o in rows})
+                  print('[result] ' + json.dumps({'found':len(set(unknown)&set(archive)), 'missing':len(set(unknown)-set(archive)), 'sample':{k:{f:archive[k].get(f) for f in ('status','finish_as','size','left','price','create_time','finish_time')} for k in list(unknown)[:5] if k in archive}}))
           asyncio.run(main())
           PY
       - name: Remove temporary SSH key
