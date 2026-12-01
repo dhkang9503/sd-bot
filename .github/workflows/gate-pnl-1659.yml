@@ -1,0 +1,101 @@
+name: Audit Gate 1659 profit settlement (read-only)
+on:
+  push:
+    branches: [diagnostics/gate-pnl-1659]
+    paths: [.github/workflows/gate-pnl-1659.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      SSH_KEY: ${{ secrets.SSH_KEY }}
+    steps:
+      - name: Require private repository
+        env:
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+        run: test "$REPOSITORY_PRIVATE" = "true"
+      - name: Reconcile BTC fills and closed-position history (GET only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SSH_HOST"
+          test -n "$SSH_USER"
+          test -n "$SSH_KEY"
+          umask 077
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > "$RUNNER_TEMP/key"
+          ssh-keyscan -T 10 -H "$SSH_HOST" > "$RUNNER_TEMP/known_hosts"
+          test -s "$RUNNER_TEMP/known_hosts"
+          ssh -i "$RUNNER_TEMP/key" -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "$SSH_USER@$SSH_HOST" 'cd /home/ubuntu/sd-bot && .venv/bin/python -' <<'PY'
+          import asyncio, json
+          from collections import defaultdict
+          from datetime import datetime, timezone
+          from decimal import Decimal
+          from pathlib import Path
+          from dotenv import dotenv_values
+          from live.gateio_client import GateIOClient
+          from live.profit_transfer import ProfitTransfer
+
+          def kst(t):
+              return datetime.fromtimestamp(float(t), timezone.utc).isoformat()
+
+          async def main():
+              env = dotenv_values('.env')
+              path = Path(env.get('TRADING_STATE_FILE') or 'live/trading_state.json').resolve()
+              assert path.is_relative_to(Path.cwd())
+              state = json.loads(path.read_text())
+              record = state['profit_transfers']['records']['fd1c39bae0a94c2787e7a9cc86cdce2f']
+              assert record['signal_id'] == 1655 and record['symbol'] == 'BTCUSDT'
+              exclude = set(map(str, record.get('excluded_order_ids', [])))
+              known = {str(o['gate_order_id']) for o in state['orders'].values()
+                       if o['signal_id'] == 1655 and o['kind'] == 'ENTRY' and o.get('gate_order_id')} - exclude
+              start, end = int(record['started_at']), int(record['ended_at']) + 10
+              totals = defaultdict(lambda: Decimal(0))
+              unmatched = defaultdict(lambda: Decimal(0))
+              closes = defaultdict(lambda: Decimal(0))
+              seen = set()
+              async with GateIOClient(api_key=env['GATE_API_KEY'], api_secret=env['GATE_API_SECRET'],
+                                      host=env.get('GATE_API_HOST') or 'https://api.gateio.ws',
+                                      settle='usdt', live_trading=False) as client:
+                  for offset in range(0, 1000, 100):
+                      rows = await client._request('GET', '/futures/usdt/my_trades_timerange',
+                          params={'contract': 'BTC_USDT', 'from': start, 'to': end,
+                                  'limit': 100, 'offset': offset}, private=True)
+                      assert isinstance(rows, list)
+                      for row in rows:
+                          assert row['contract'] == 'BTC_USDT'
+                          trade = str(row['trade_id'])
+                          assert trade not in seen
+                          seen.add(trade)
+                          size = Decimal(str(row['size']))
+                          closed = abs(Decimal(str(row.get('close_size') or '0')))
+                          tag = str(row.get('text') or '').strip().lower()
+                          group = tag if tag in {'web','api','ios','android','app','mobile',''} else ('sd-bot' if tag.startswith('t-sd') else 'other')
+                          if size > 0:
+                              qty = size - closed
+                              owned = str(row['order_id']) in known
+                              totals['bot_entry' if owned else 'other_entry'] += qty
+                              if not owned:
+                                  unmatched[(kst(int(float(row['create_time']))), group)] += qty
+                          elif closed:
+                              totals['closed_long'] += closed
+                              closes[kst(int(float(row['create_time'])))] += closed
+                      if len(rows) < 100:
+                          break
+                  else:
+                      raise RuntimeError('trade window exceeded pagination bound')
+                  history = await client.get_closed_positions('BTCUSDT', record['started_at'])
+              history = ProfitTransfer.matching_history(record, history)
+              print('[audit] ' + json.dumps({
+                  'known_orders': len(known), 'trade_count': len(seen),
+                  'totals': totals, 'other_entries': [[t, tag, qty] for (t, tag), qty in sorted(unmatched.items())],
+                  'closes': sorted(closes.items()), 'history': history,
+              }, default=str))
+          asyncio.run(main())
+          PY
+      - name: Remove temporary SSH key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/known_hosts"
