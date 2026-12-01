@@ -41,7 +41,7 @@ jobs:
       SSH_USER: ${{ secrets.SSH_USER }}
       SSH_KEY: ${{ secrets.SSH_KEY }}
       INPUT_SCOPE: range
-      INPUT_MINUTES: ${{ inputs.minutes }}
+      INPUT_MINUTES: '30'
       INPUT_SINCE: '2026-12-01T02:10:00Z'
       INPUT_UNTIL: '2026-12-01T04:10:00Z'
       INPUT_EXCHANGE: GATE
