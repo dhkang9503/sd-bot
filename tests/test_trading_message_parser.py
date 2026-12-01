@@ -124,6 +124,33 @@ class CloseMessageTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(ActionType.NOOP, parse_message(text)[0].type)
 
+    def test_conditional_exit_without_fixed_price_never_creates_close_or_stop(self):
+        for text, reply_to in (
+            ('여기서 슈팅 한방 나오면 익절치겠음', None),
+            ('여기서 슈팅 한방 나오면...\n익절치겠음', 1647),
+            ('슈팅 나오면익절치겠음', None),
+            ('비트 더 밀리면 시장가 손절 ㄱㄱ', 1647),
+            ('비트 전고 찍으면 반익반본 ㄱㄱ', None),
+            ('위로 가면 본절로 바꾸자', None),
+            ('시장가 익절은 슈팅 나오면 치겠음', None),
+        ):
+            with self.subTest(text=text):
+                actions = parse_message(text, message_id=1650, reply_to_message_id=reply_to)
+                self.assertEqual([ActionType.NOOP], [action.type for action in actions])
+                self.assertEqual('CONDITIONAL_EXIT_WITHOUT_FIXED_PRICE', actions[0].reason)
+
+    def test_conditional_guard_preserves_priced_and_immediate_exit_commands(self):
+        priced, = parse_message('비트 70,000 오면 익절')
+        self.assertEqual(ActionType.SET_TAKE_PROFIT, priced.type)
+        self.assertEqual(PriceMode.FIXED, priced.price_mode)
+        self.assertEqual(Decimal('70000'), priced.price)
+        for text in ('비트 지금 시장가 익절 ㄱㄱ', '화면 확인. 비트 시장가 익절 ㄱㄱ',
+                     '슈팅 나오면 알려줄게. 비트 지금 시장가 익절 ㄱㄱ'):
+            with self.subTest(text=text):
+                action, = parse_message(text)
+                self.assertEqual(ActionType.CLOSE_MARKET, action.type)
+                self.assertEqual(Decimal('1'), action.fraction)
+
     def test_market_stop_for_unsupported_assets_requires_review(self):
         for text in ("솔라나 시장가 손절 ㄱㄱㄱ", "SOL 시장가 손절 ㄱㄱㄱ"):
             with self.subTest(text=text):
@@ -348,3 +375,4 @@ class CancelAndControlMessageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

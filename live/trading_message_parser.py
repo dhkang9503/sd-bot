@@ -92,6 +92,17 @@ UNSUPPORTED_ASSET_RE = re.compile(
 
 PRICE_TOKEN_RE = re.compile(r"(?<![\w.])(?P<number>\d[\d,.]*)(?P<unit>[Kk$])?")
 ENTRY_REPLY_STOP_REASON = 'ENTRY_REPLY_STOP_LOSS'
+BREAKEVEN_RE = re.compile(r"본절|본전|반익반(?:본|복)")
+# Common Korean conditional verb endings, excluding unrelated nouns such as
+# 화면/측면. The exit-word lookahead also accepts chat text without a space.
+CONDITIONAL_PREDICATE_RE = re.compile(
+    r"(?<![가-힣])(?:[가-힣]+(?:으면|다면|라면|려면|자면)|"
+    r"[가-힣]*(?:오|가|하|되|지|리|이|주|보|나|서|타|치|뜨|차|내|해|줘|티|쏘|키)면)"
+    r"(?=$|[^가-힣]|익절|반익|손절|본절|본전|시장가|전량|청산|정리|탈출)"
+)
+# Newlines and an ellipsis immediately after a connective can still belong
+# to the same instruction. A finished sentence or a price decimal is not it.
+EXIT_SENTENCE_SPLIT_RE = re.compile(r"(?<![면.!?…])[.!?…]+\s+")
 
 
 def ignored_message_keyword(text: str) -> str | None:
@@ -384,6 +395,14 @@ def _is_full_close(text: str) -> bool:
     return any(re.search(pattern, text) for pattern in patterns)
 
 
+def _has_conditional_exit(text: str) -> bool:
+    return any(
+        CONDITIONAL_PREDICATE_RE.search(clause)
+        and (_is_full_close(clause) or _partial_fraction(clause) is not None or BREAKEVEN_RE.search(clause))
+        for clause in EXIT_SENTENCE_SPLIT_RE.split(text)
+    )
+
+
 def parse_message(
     text: str,
     *,
@@ -539,7 +558,7 @@ def parse_message(
             )
         )
 
-    needs_breakeven = bool(re.search(r"본절|본전|반익반(?:본|복)", normalized))
+    needs_breakeven = bool(BREAKEVEN_RE.search(normalized))
     if needs_breakeven:
         close_actions.append(
             _control_action(
@@ -552,6 +571,13 @@ def parse_message(
             )
         )
     if close_actions:
+        # Only the explicit price parsers above may turn a conditional exit
+        # into an exchange order. Never remove the condition and close now.
+        if _has_conditional_exit(normalized):
+            return (_control_action(
+                ActionType.NOOP, message_id, reply_to_message_id, symbols,
+                reason="CONDITIONAL_EXIT_WITHOUT_FIXED_PRICE",
+            ),)
         return tuple(close_actions)
 
     if trade_words:
