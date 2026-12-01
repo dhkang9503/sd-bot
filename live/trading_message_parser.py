@@ -107,7 +107,7 @@ EXIT_SENTENCE_SPLIT_RE = re.compile(r"(?<![면.!?…])[.!?…]+\s+")
 
 def ignored_message_keyword(text: str) -> str | None:
     """Match excluded keywords in raw text, before any trading interpretation."""
-    return next((word for word in ("이더", "조쿠", "좆쿠") if word in text), None)
+    return next((word for word in ("이더", "조쿠", "좆쿠", "빅맨") if word in text), None)
 
 
 def normalize_text(text: str) -> str:

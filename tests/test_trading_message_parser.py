@@ -360,7 +360,7 @@ class CancelAndControlMessageTests(unittest.TestCase):
                 self.assertEqual((), parse_message(text, message_id=3000))
 
     def test_excluded_keyword_bypasses_trading_parser_for_all_message_types(self):
-        for word in ("이더", "조쿠", "좆쿠"):
+        for word in ("이더", "조쿠", "좆쿠", "빅맨"):
             for text in (
                 f"{word} 비트 시장가익절",
                 f"{word}\nETH USDT -롱 10배\n1차 2695~2725 10%\n익절가 대기",
@@ -371,6 +371,13 @@ class CancelAndControlMessageTests(unittest.TestCase):
                 ) as normalize:
                     self.assertEqual((), parse_message(text, message_id=1246))
                     normalize.assert_not_called()
+
+    def test_bigman_solana_entry_is_not_mistaken_for_partial_exit(self):
+        text = (
+            "빅맨 \n\n솔라나\n\n(롱)\n\n1차 진입가 73.3 - 72.8 / 비중 5% - 10%"
+            "\n\n익절가 대기\n\n손절가 72.2\n(손익비 트라이)"
+        )
+        self.assertEqual((), parse_message(text, message_id=1657))
 
 
 if __name__ == "__main__":

@@ -187,7 +187,7 @@ class TelegramRunnerDeduplicationTests(unittest.IsolatedAsyncioTestCase):
         self.runner.executor.execute_many.assert_awaited_once()
 
     async def test_excluded_messages_are_logged_without_parsing_or_execution(self) -> None:
-        for word in ("이더", "조쿠", "좆쿠"):
+        for word in ("이더", "조쿠", "좆쿠", "빅맨"):
             text = f"{word} 비트 시장가익절"
             with self.subTest(word=word), patch(
                 "live.telegram_runner.parse_message"
@@ -284,3 +284,4 @@ class QueuedReceiverTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
