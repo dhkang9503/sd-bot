@@ -1,0 +1,155 @@
+name: Deploy Gate per-position profit to EC2
+
+on:
+  push:
+    branches: [deploy/gate-position-profit-20261201]
+    paths: [.github/workflows/deploy-gate-position-profit.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-ec2
+  cancel-in-progress: true
+
+jobs:
+  test-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DEPLOY_HOST: ${{ secrets.SSH_HOST }}
+      DEPLOY_USER: ${{ secrets.SSH_USER }}
+      DEPLOY_KEY: ${{ secrets.SSH_KEY }}
+
+    steps:
+      - name: Require private repository
+        env:
+          PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
+        run: test "$PRIVATE_REPOSITORY" = true
+
+      - name: Check out tested production commit
+        uses: actions/checkout@v7
+        with:
+          ref: 'cea27e05f475a88080bc5309e70bf81e2b4c3c7a'
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install and test
+        run: |
+          python -m pip install --requirement requirements.txt
+          python -m compileall -q live tests
+          python -m unittest discover -s tests -v
+
+      - name: Configure SSH
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_HOST"
+          test -n "$DEPLOY_USER"
+          test -n "$DEPLOY_KEY"
+
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$RUNNER_TEMP/deploy_key"
+          chmod 600 "$RUNNER_TEMP/deploy_key"
+          ssh-keyscan -T 10 -H "$DEPLOY_HOST" > "$RUNNER_TEMP/known_hosts"
+
+          cat > "$HOME/.ssh/config" <<EOF
+          Host deploy-target
+            HostName $DEPLOY_HOST
+            User $DEPLOY_USER
+            IdentityFile $RUNNER_TEMP/deploy_key
+            UserKnownHostsFile $RUNNER_TEMP/known_hosts
+            StrictHostKeyChecking yes
+            BatchMode yes
+          EOF
+          chmod 600 "$HOME/.ssh/config"
+          ssh deploy-target 'echo "SSH connection established"'
+
+      - name: Prepare EC2 deployment directory
+        run: |
+          ssh deploy-target 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          if ! command -v rsync >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y rsync
+          fi
+          mkdir -p /home/ubuntu/sd-bot
+          REMOTE
+
+      - name: Record deployment version
+        run: git rev-parse HEAD > .bot_version
+
+      - name: Preserve configured state paths
+        run: |
+          ssh deploy-target 'python3 -' < deploy/preserve_state_paths.py > "$RUNNER_TEMP/state-filters"
+
+      - name: Synchronize repository
+        run: |
+          rsync -az --delete --delete-delay --itemize-changes \
+            --filter="merge $RUNNER_TEMP/state-filters" \
+            --exclude='/.git/' \
+            --exclude='/.env' \
+            --exclude='/recover_msg.txt' \
+            --exclude='/.venv/' \
+            --exclude='*.session' \
+            --exclude='*.session-journal' \
+            --exclude='__pycache__/' \
+            --exclude='*.pyc' \
+            --exclude='/live/*.json' \
+            --exclude='/live/*.sqlite3*' \
+            --exclude='/live/.*.tmp' \
+            --exclude='/live/.trading_state.json.*.tmp' \
+            ./ deploy-target:/home/ubuntu/sd-bot/
+
+      - name: Install runtime and restart service
+        run: |
+          ssh deploy-target 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /home/ubuntu/sd-bot
+
+          if [ ! -x .venv/bin/python ]; then
+            if ! python3 -m venv .venv; then
+              sudo apt-get update
+              sudo apt-get install -y python3-venv
+              python3 -m venv .venv
+            fi
+          fi
+
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install --requirement requirements.txt
+          .venv/bin/python -m compileall -q live
+
+          sudo install -m 0644 deploy/sd-bot.service /etc/systemd/system/sd-bot.service
+          sudo systemctl daemon-reload
+          sudo systemctl enable sd-bot.service
+          sudo systemctl reset-failed sd-bot.service || true
+
+          show_service_diagnostics() {
+            sudo systemctl --no-pager --full status sd-bot.service || true
+            sudo journalctl -u sd-bot.service --no-pager -n 100 || true
+          }
+
+          if ! sudo systemctl restart sd-bot.service; then
+            show_service_diagnostics
+            exit 1
+          fi
+
+          sleep 15
+          if ! sudo systemctl is-active --quiet sd-bot.service; then
+            show_service_diagnostics
+            exit 1
+          fi
+          restarts="$(sudo systemctl show sd-bot.service --property=NRestarts --value)"
+          if [ "${restarts:-0}" -ne 0 ]; then
+            echo "sd-bot.service restarted unexpectedly: $restarts"
+            show_service_diagnostics
+            exit 1
+          fi
+
+          show_service_diagnostics
+          REMOTE
