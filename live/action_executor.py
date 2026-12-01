@@ -110,12 +110,15 @@ class ExecutionConfig:
     order_headroom: int = 0
     profit_transfer_enabled: bool = False
     profit_transfer_pct: Decimal = Decimal('50')
+    profit_transfer_basis: str = 'high_water'
 
     def __post_init__(self) -> None:
         if self.grid_points <= 0:
             raise ValueError("grid_points must be positive")
         if not self.profit_transfer_pct.is_finite() or not 0 < self.profit_transfer_pct <= 100:
             raise ValueError('profit_transfer_pct must be above 0 and at most 100')
+        if self.profit_transfer_basis not in {'position', 'high_water'}:
+            raise ValueError('invalid profit transfer basis')
 
 @dataclass(frozen=True)
 class ExecutionResult:

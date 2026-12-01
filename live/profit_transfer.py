@@ -254,18 +254,26 @@ class ProfitTransfer:
             return
         # Accounting and the transfer intent are persisted together. A crash
         # cannot book the same close twice or forget an outstanding entitlement.
-        net = sum((number(r['net_pnl']) for r in snapshot), Decimal('0'))
+        zero = Decimal('0')
+        position_pnls = [number(r['net_pnl']) for r in snapshot]
+        net = sum(position_pnls, zero)
         cumulative = number(ledger['cumulative_pnl']) + net
         high_water = number(ledger['high_water'])
-        new_profit = max(Decimal('0'), cumulative - high_water)
+        basis = self.executor.config.profit_transfer_basis
+        if basis == 'position':
+            # Each deduplicated lifecycle already includes partial exits and
+            # fees. A separately closed losing position never offsets it.
+            new_profit = sum((max(zero, pnl) for pnl in position_pnls), zero)
+        else:
+            new_profit = max(zero, cumulative - high_water)
         entitlement = new_profit * number(record['pct']) / 100 + number(ledger['carry'])
         amount = entitlement.quantize(QUANTUM, rounding=ROUND_DOWN)
         ledger.update(cumulative_pnl=str(cumulative), high_water=str(max(high_water, cumulative)),
                       carry=str(entitlement - amount))
         self.save(ledger, record, phase='planned' if amount > 0 else 'no_transfer',
                   net_pnl=str(net), new_profit=str(new_profit), amount=format(amount, 'f'),
-                  cumulative_pnl=str(cumulative), high_water=ledger['high_water'])
-        self.log('PROFIT_SETTLED', record, net_pnl=str(net), new_profit=str(new_profit),
+                  profit_basis=basis, cumulative_pnl=str(cumulative), high_water=ledger['high_water'])
+        self.log('PROFIT_SETTLED', record, profit_basis=basis, net_pnl=str(net), new_profit=str(new_profit),
                  amount=record['amount'], cumulative_pnl=str(cumulative), high_water=ledger['high_water'])
 
     async def _transfer(self, ledger, record):
@@ -341,7 +349,6 @@ class ProfitTransfer:
                 self.save(persisted, durable, error=str(exc)[:1000])
                 self.log('PROFIT_SETTLEMENT_ERROR', durable, level=logging.ERROR, error=str(exc)[:1000])
                 raise
-            # Maintain chronological loss recovery and never pass an unresolved
-            # earlier settlement to book a newer position's profit.
+            # Never pass an unresolved earlier settlement to book a newer one.
             if record['phase'] not in TERMINAL | {'tracking'}:
                 break

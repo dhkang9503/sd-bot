@@ -167,6 +167,41 @@ class ProfitTransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('120', ledger['cumulative_pnl'])
         self.assertEqual('120', ledger['high_water'])
 
+    async def test_gate_position_basis_after_upgrade_ignores_old_loss_without_replaying_settlements(self):
+        for message, pnl in enumerate(('100', '-317', '25'), start=1):
+            record = await self.enter(message)
+            await self.fill()
+            await self.close(record, pnl)
+            await self.settle()
+        existing_records = self.records()
+        self.assertEqual(['confirmed', 'no_transfer', 'no_transfer'], [r['phase'] for r in existing_records])
+
+        record = await self.enter(4)
+        await self.fill()
+        # A lifecycle already tracking before rollout uses the new basis when
+        # it settles. Old confirmed and zero-transfer records stay untouched.
+        self.restart(profit_transfer_basis='position')
+        await self.close(record, '1.32513475')
+        await self.settle()
+        await self.executor.maintain_profit_transfers()
+        self.assertEqual(['50.00000000', '0.66256737'], [t['amount'] for t in self.gate.transfers])
+        by_signal = {r['signal_id']: r for r in self.records()}
+        self.assertEqual(existing_records, [by_signal[i] for i in (1, 2, 3)])
+        self.assertEqual('position', by_signal[4]['profit_basis'])
+
+    async def test_gate_position_basis_does_not_offset_separately_closed_cleanup_lifecycles(self):
+        self.restart(profit_transfer_basis='position')
+        record = await self.enter()
+        await self.fill()
+        await self.close(record, '100')
+        self.gate.history[-1]['closed_quantity'] = str(int(self.gate.history[-1]['closed_quantity']) - 1)
+        self.gate.history.append(self.history_row(record, '-120', key='cleanup-cycle',
+                                                 opened_at=str(self.clock - 1), closed_quantity='1'))
+        await self.settle()
+        self.assertEqual('50.00000000', self.gate.transfers[0]['amount'])
+        self.assertEqual('-20', self.records()[0]['net_pnl'])
+        self.assertEqual('100', self.records()[0]['new_profit'])
+
     async def test_net_pnl_is_not_charged_fees_a_second_time(self):
         record = await self.enter()
         await self.fill()

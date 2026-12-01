@@ -53,7 +53,7 @@ OKX는 명시적으로 활성화해야 한다. 변경 전 기준 커밋은
 | `EXECUTION_QUEUE_FILE` | live/execution_queue.sqlite3 |
 | `GATE_PROFIT_TRANSFER_ENABLED` | false; 신규 포지션 종료 수익을 Gate 현물 지갑으로 내부이체 |
 | `OKX_PROFIT_TRANSFER_ENABLED` | false; 신규 포지션 종료 수익을 OKX 자금 계정으로 내부이체 |
-| `PROFIT_TRANSFER_PCT` | 50; 손실 회복 후 누적 순손익 최고치 증가분의 이체 비율 |
+| `PROFIT_TRANSFER_PCT` | 50; Gate는 개별 종료 포지션 순수익, OKX는 누적 순손익 최고치 증가분의 이체 비율 |
 
 Gate는 single/cross, OKX는 net_mode/cross를 사용한다. OKX는 Futures 또는
 Multi-currency margin 계정 모드만 허용하며, 계정 모드를 봇이 임의 변경하지 않는다.
@@ -69,9 +69,10 @@ OKX 산정 총액은 USDT cashBal이며, 가용액은 availEq/availBal이다.
 
 ## 종료 수익 보관
 
-선택적으로 신규 포지션의 전량 종료 후 수수료·펀딩이 반영된 순실현손익을 조회하고,
-손실을 회복한 누적 순손익의 새 최고치 증가분 중 `PROFIT_TRANSFER_PCT`%를 보관 지갑으로 옮긴다.
-Gate는 선물→현물, OKX는 거래→자금 계정이며, 외부 출금 권한은 사용하지 않는다.
+선택적으로 신규 포지션의 전량 종료 후 수수료·펀딩이 반영된 순실현손익을 조회한다.
+Gate는 과거 손실과 별개로 해당 포지션의 양수 순수익 중 `PROFIT_TRANSFER_PCT`%를
+선물→현물로 옮긴다. OKX는 누적 순손익 최고치 증가분의 같은 비율을 거래→자금 계정으로
+옮긴다. 외부 출금 권한은 사용하지 않는다.
 업데이트 당시 기존 포지션·주문은 제외하고, 활성화 후 신규 진입 시 등록된 계획은 재시작해도 유지한다.
 이체 결과가 불확실하면 해당 거래소의 신규 진입을 보류하고 종료 지시는 계속 처리한다.
 Gate 응답 유실로 이체 ID가 없으면 자동 재전송하지 않는다.

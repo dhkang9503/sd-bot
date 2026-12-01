@@ -100,7 +100,8 @@ async def async_main() -> None:
                 order_headroom=settings.gate_order_headroom if name == 'GATE' else settings.okx_order_headroom,
                 profit_transfer_enabled=(settings.gate_profit_transfer_enabled if name == 'GATE'
                                          else settings.okx_profit_transfer_enabled),
-                profit_transfer_pct=settings.profit_transfer_pct))
+                profit_transfer_pct=settings.profit_transfer_pct,
+                profit_transfer_basis='position' if name == 'GATE' else 'high_water'))
         dispatcher = ActionDispatcher(settings.queue_file, executors, receipt_state)
         runner = TelegramTradingRunner(api_id=settings.telegram_api_id, api_hash=settings.telegram_api_hash,
             session=settings.telegram_session, chat_id=settings.telegram_chat_id,
@@ -114,7 +115,9 @@ async def async_main() -> None:
               okx_grid=settings.okx_grid_points, reserve=settings.margin_reserve_pct,
               gate_profit_transfer=settings.gate_profit_transfer_enabled,
               okx_profit_transfer=settings.okx_profit_transfer_enabled,
-              profit_transfer_pct=settings.profit_transfer_pct)
+              profit_transfer_pct=settings.profit_transfer_pct,
+              profit_transfer_basis={name: executor.config.profit_transfer_basis
+                                     for name, executor in executors.items()})
         health_task = asyncio.create_task(heartbeat(dispatcher, runner))
         await runner.run()
     finally:
