@@ -493,7 +493,6 @@ class ActionExecutor:
             raise ExecutionRejected('entry plan was cancelled by an exit or already terminated')
         submissions = self.state.entry_submissions()
         if str(action.signal_id) in submissions:
-            await self.profit.before_entry()
             if submissions[str(action.signal_id)]['revision_hash'] != plan_hash:
                 raise ExecutionRejected('initial entry is incomplete; resolve it before editing')
             count = await EntrySubmission(self).resume(action.signal_id)
@@ -519,8 +518,6 @@ class ActionExecutor:
             raise ExecutionRejected("entry replacement is pending; resolve it before a new entry plan")
         if requested_allocation > 100:
             raise ExecutionRejected("entry weights exceed 100%")
-
-        await self.profit.before_entry()
 
         active = self.state.active_signal_for_symbol(symbol)
         if active and active["signal_id"] != action.signal_id:
@@ -614,7 +611,7 @@ class ActionExecutor:
             local_id = (f'sd{action.signal_id}l{output["step"]}g{output["grid_index"]}{plan_hash[:5]}'[:26]
                         if action.signal_id > 0 else 'sdi' + identity[:23])
             journal['outputs'].append(dict(output, local_id=local_id, phase='planned'))
-        profit_record = await self.profit.new_record(action)
+        profit_record = self.profit.new_record(action)
         self.state.begin_entry(
             action,
             plan_hash, journal,

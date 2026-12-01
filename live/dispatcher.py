@@ -14,7 +14,6 @@ from .action_executor import ExecutionResult
 from .state_store import action_json
 from .trading_message_parser import Action, ActionType, EntryLeg, Side, TargetKind, PriceMode
 from .logging_setup import event, exchange_context, job_context
-from .profit_transfer import ProfitSettlementPending
 
 
 class EntryInterrupted(RuntimeError):
@@ -183,10 +182,9 @@ class ActionDispatcher:
         executor = self.executors[name]
         if getattr(executor.config, 'profit_transfer_enabled', False) is not True:
             return
-        # A queued market exit always goes first. Settlement uses this same
-        # worker, not a concurrent task touching the trading account.
-        row = self.next_job(name)
-        if row is not None and row['priority'] == 0:
+        # Trade jobs go first. Keep account writes serialized so a transfer
+        # cannot withdraw collateral between entry sizing and order placement.
+        if self.next_job(name) is not None:
             return
         try:
             await executor.maintain_profit_transfers()
@@ -257,8 +255,7 @@ class ActionDispatcher:
                                            for r in results)
                         and any(a.type is ActionType.CLOSE_MARKET and (a.fraction or Decimal('1')) >= 1
                                 and a.target in {TargetKind.ALL_ACTIVE, TargetKind.SYMBOLS} for a in actions))
-                    # An entry awaiting profit settlement has no orders yet.
-                    # A full exit still supersedes it when the account is flat.
+                    # A full exit still supersedes older queued entries when flat.
                     if empty_full_exit or any(r.action_type is ActionType.CLOSE_MARKET and r.status == 'executed' for r in results):
                         self.invalidate_older(name, row, actions)
                     event('JOB_COMPLETED' , results=[f'{r.action_type.value}:{r.status}' for r in results])
@@ -268,9 +265,6 @@ class ActionDispatcher:
                 except EntryInterrupted as exc:
                     status, error = 'superseded', str(exc)
                     event('JOB_SUPERSEDED', reason=error)
-                except ProfitSettlementPending as exc:
-                    status, error = 'pending', str(exc)
-                    event('JOB_WAITING_FOR_PROFIT_SETTLEMENT', reason=error)
                 except Exception as exc:
                     status, error = 'failed', str(exc)
                     logging.getLogger(__name__).exception('JOB_FAILED')

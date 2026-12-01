@@ -54,8 +54,10 @@ Gate는 Wallet 읽기·쓰기, OKX는 Transfer 권한이 필요하다. 외부 �
   `profit_transfers`에 원자적으로 저장한다. 별도 상태 경로/배포 보존 설정은 필요 없다.
   비율은 계획 등록 시 저장하며, 이미 등록된 계획의 비율은 환경변수 변경으로 바뀌지 않는다.
 
-정산/이체는 거래소별 기존 실행기에서 직렬 처리한다. 결과가 불확실하면 해당 거래소의
-새 진입 작업을 큐에 보류하며, 종료 지시는 우선 처리하고 다른 거래소는 계속 동작한다.
+새 픽과 재시작 시 주문 복구는 이전 정산이나 이체를 기다리지 않는다. 정산/이체는
+거래소별 실행기에 처리할 거래 작업이 없을 때 실행한다. 거래소에 남은 포지션이나
+주문이 있으면 이체는 기다린다. Gate의 수량 불일치 건은 보류해도 이후 포지션은
+별도로 정산한다. OKX의 누적 최고치 정산은 기존 순서를 유지한다.
 이체 요청 응답만으로 완료 처리하지 않고 별도의 상태 조회로 금액·경로·ID를 확인한다.
 요청이 거절됐음이 확인된 경우에만 재시도한다.
 
@@ -67,5 +69,5 @@ OKX는 저장한 `clientId`로 조회하지만, 조회 결과가 없다는 이�
 진단 액션에는 `profit_transfers`가 포함된다. 주요 이벤트는
 `PROFIT_SETTLEMENT_STARTED`, `PROFIT_HISTORY_PENDING`, `PROFIT_HISTORY_VOLUME_PENDING`,
 `PROFIT_SETTLED`, `PROFIT_TRANSFER_REQUESTED`, `PROFIT_TRANSFER_COMPLETED`,
-`PROFIT_TRANSFER_UNCONFIRMED`, `PROFIT_SETTLEMENT_ERROR`, `JOB_WAITING_FOR_PROFIT_SETTLEMENT`다.
+`PROFIT_TRANSFER_UNCONFIRMED`, `PROFIT_SETTLEMENT_ERROR`다.
 

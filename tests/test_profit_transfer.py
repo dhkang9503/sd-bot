@@ -15,7 +15,6 @@ from live.action_executor import ActionExecutor, ExecutionConfig
 from live.dispatcher import ActionDispatcher
 from live.exchange import ExchangeError
 from live.gateio_client import GateIOClient
-from live.profit_transfer import ProfitSettlementPending
 from live.runtime import recover_exchanges
 from live.state_store import StateStore
 from live.trading_message_parser import parse_message
@@ -209,21 +208,22 @@ class ProfitTransferTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertEqual('48.75000000', self.gate.transfers[0]['amount'])
 
-    async def test_history_delay_retains_new_entry_and_does_not_guess(self):
+    async def test_history_delay_does_not_block_orders_or_guess_profit(self):
         record = await self.enter()
         await self.fill()
         await self.close(record)
         self.gate.history = []
         await self.executor.maintain_profit_transfers()
         self.assertEqual('settling', self.records()[0]['phase'])
-        with self.assertRaises(ProfitSettlementPending):
-            await self.enter(2)
-        self.assertEqual(1, len(self.records()))
+        await self.enter(2)
+        self.assertEqual(2, len(self.records()))
+        self.assertEqual(2, len(self.gate.open_futures_orders['BTCUSDT']))
         self.assertFalse(self.gate.transfers)
         self.gate.history = [self.history_row(record)]
         await self.settle()
-        await self.enter(2)
-        self.assertEqual(2, len(self.records()))
+        self.assertEqual('settling', self.records()[0]['phase'])
+        self.assertEqual(2, len(self.gate.open_futures_orders['BTCUSDT']))
+        self.assertFalse(self.gate.transfers)
 
     async def test_unfilled_grid_stays_open_and_cancelled_unfilled_plan_has_no_payout(self):
         record = await self.enter()
@@ -343,7 +343,7 @@ class ProfitTransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('confirmed', self.records()[0]['phase'])
         self.assertEqual('100', self.state.profit_transfers()['cumulative_pnl'])
 
-    async def test_uncertain_transfer_not_found_stays_blocked_without_second_post(self):
+    async def test_uncertain_transfer_does_not_block_orders_or_post_again(self):
         record = await self.enter()
         await self.fill()
         await self.close(record)
@@ -352,8 +352,9 @@ class ProfitTransferTests(unittest.IsolatedAsyncioTestCase):
             await self.settle()
         self.restart()
         await self.executor.maintain_profit_transfers()
-        with self.assertRaises(ProfitSettlementPending):
-            await self.enter(2)
+        await self.enter(2)
+        self.assertEqual(2, len(self.gate.open_futures_orders['BTCUSDT']))
+        self.assertEqual('submitting', self.records()[0]['phase'])
         self.gate.transfer_profit.assert_awaited_once()
 
     async def test_known_rejection_can_retry_after_balance_or_permission_fix(self):
@@ -509,12 +510,12 @@ class ProfitTransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('100', self.state.profit_transfers()['cumulative_pnl'])
         self.assertEqual('50.00000000', self.gate.transfers[0]['amount'])
 
-    async def test_enrollment_history_failure_keeps_entry_queued_without_any_order(self):
+    async def test_new_entry_enrolls_locally_without_querying_history(self):
         self.gate.get_closed_positions = AsyncMock(side_effect=TimeoutError('history offline'))
-        with self.assertRaises(ProfitSettlementPending):
-            await self.enter()
-        self.assertFalse(self.records())
-        self.assertFalse(self.gate.open_futures_orders['BTCUSDT'])
+        await self.enter()
+        self.gate.get_closed_positions.assert_not_awaited()
+        self.assertEqual('tracking', self.records()[0]['phase'])
+        self.assertEqual(2, len(self.gate.open_futures_orders['BTCUSDT']))
 
     async def test_wrong_transfer_amount_is_never_confirmed_or_reposted(self):
         record = await self.enter()
@@ -533,7 +534,7 @@ class ProfitTransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, len(self.gate.transfers))
         self.assertEqual('confirmed', self.records()[0]['phase'])
 
-    async def test_transfer_mismatch_logs_expected_and_actual_and_blocks_new_entry(self):
+    async def test_transfer_mismatch_logs_expected_and_actual_without_blocking_entry(self):
         record = await self.enter()
         await self.fill()
         await self.close(record)
@@ -551,12 +552,11 @@ class ProfitTransferTests(unittest.IsolatedAsyncioTestCase):
                                  mismatch.fields['expected'])
                 for key, value in changes.items():
                     self.assertEqual(value, mismatch.fields['actual'][key])
-                self.restart()
-                with self.assertRaises(ProfitSettlementPending):
-                    await self.enter(message=2)
                 self.assertEqual('submitting', self.records()[0]['phase'])
                 self.assertEqual(1, len(self.gate.transfers))
-                self.assertFalse(self.gate.open_futures_orders['BTCUSDT'])
+        self.restart()
+        await self.enter(message=2)
+        self.assertEqual(2, len(self.gate.open_futures_orders['BTCUSDT']))
 
     async def test_restart_confirms_uppercase_gate_transfer_then_recovers_with_new_balance(self):
         import live.runtime as runtime
@@ -602,6 +602,9 @@ class ProfitTransferTests(unittest.IsolatedAsyncioTestCase):
                 # Completed venue receipts make repeating startup idempotent.
                 await dispatcher.startup['GATE']()
                 await dispatcher.startup['OKX']()
+            self.assertEqual('submitting', self.records()[0]['phase'])
+            adapter._request.assert_not_awaited()
+            await self.executor.maintain_profit_transfers()
             self.assertEqual('confirmed', self.records()[0]['phase'])
             self.assertIsNone(self.records()[0]['error'])
             self.assertEqual(1, len(self.gate.transfers))
@@ -630,33 +633,56 @@ class ProfitTransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, len(self.gate.transfers))
         self.assertEqual('100', self.state.profit_transfers()['cumulative_pnl'])
 
-    async def test_queue_retains_waiting_entry_and_exit_can_overtake_it(self):
+    async def test_queue_places_entry_while_previous_position_volume_mismatches(self):
+        self.restart(profit_transfer_basis='position')
         record = await self.enter()
         await self.fill()
         await self.close(record)
-        self.gate.history = []
+        self.gate.history[-1]['closed_quantity'] = '396'
+        await self.executor.maintain_profit_transfers()
+        self.assertEqual('settling', self.records()[0]['phase'])
+        self.clock += 100
         d = ActionDispatcher(self.path / 'queue.sqlite3', {'GATE': self.executor})
         try:
             await d.dispatch(parse_message(ENTRY, message_id=2), 'entry-2')
             d.start()
-            for _ in range(100):
-                row = d.db.execute('SELECT status,error FROM jobs').fetchone()
-                if row['error']:
-                    break
-                await asyncio.sleep(.005)
-            self.assertEqual('pending', row['status'])
-            self.assertIn('settlement pending', row['error'])
-            await d.dispatch(parse_message('비트 시장가 손절 ㄱㄱ', message_id=999), 'exit')
-            for _ in range(100):
-                result = d.db.execute("SELECT status FROM jobs WHERE priority=0").fetchone()
-                if result and result[0] == 'done':
-                    break
-                await asyncio.sleep(.005)
-            self.assertEqual('done', result[0])
-            self.assertEqual('superseded', d.db.execute('SELECT status FROM jobs WHERE priority=1').fetchone()[0])
+            await asyncio.wait_for(d.drain(), timeout=3)
+            self.assertEqual('done', d.db.execute('SELECT status FROM jobs').fetchone()[0])
+            self.assertEqual('ACTIVE', self.state.get_signal(2)['status'])
+            self.assertEqual(2, len(self.gate.open_futures_orders['BTCUSDT']))
+            self.assertEqual('settling', self.records()[0]['phase'])
             self.assertFalse(self.gate.transfers)
         finally:
             await d.close()
+        second = self.records()[1]
+        await self.fill()
+        await self.close(second, '20')
+        await self.settle()
+        self.assertEqual(['settling', 'confirmed'], [r['phase'] for r in self.records()])
+        self.assertEqual(['10.00000000'], [t['amount'] for t in self.gate.transfers])
+
+    async def test_recovered_same_signal_does_not_feed_new_fills_into_old_settlement(self):
+        self.restart(profit_transfer_basis='position')
+        first = await self.enter()
+        await self.fill()
+        await self.close(first)
+        original = self.gate.history[-1]
+        # The old unmatched close equals both cycles' combined entry volume.
+        # Auditing by signal ID alone would accept it after the second closes.
+        original['closed_quantity'] = str(2 * int(original['closed_quantity']))
+        await self.executor.maintain_profit_transfers()
+        self.clock += 100
+        revision = parse_message(ENTRY + '\n손절가 70000', message_id=first['signal_id'])
+        await self.executor.execute_many(revision, restore_entry=True)
+        second = self.records()[1]
+        await self.fill()
+        self.clock += 10
+        await self.executor.execute_many(parse_message('비트 시장가 익절 ㄱㄱ', message_id=10002))
+        self.gate.history.append(self.history_row(
+            second, '20', closed_quantity=str(int(original['closed_quantity']) // 2)))
+        await self.settle()
+        self.assertEqual(['settling', 'confirmed'], [r['phase'] for r in self.records()])
+        self.assertEqual(['10.00000000'], [t['amount'] for t in self.gate.transfers])
 
 
 if __name__ == '__main__':

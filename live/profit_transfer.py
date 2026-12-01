@@ -20,10 +20,6 @@ TERMINAL = {'confirmed', 'no_transfer', 'unfilled'}
 QUANTUM = Decimal('0.00000001')
 
 
-class ProfitSettlementPending(RuntimeError):
-    """Retain a new-entry queue job until its venue's settlement is resolved."""
-
-
 def number(value) -> Decimal:
     try:
         result = Decimal(str(value))
@@ -43,19 +39,14 @@ class ProfitTransfer:
     def enabled(self):
         return self.executor.config.live_trading and self.executor.config.profit_transfer_enabled
 
-    async def new_record(self, action):
+    def new_record(self, action):
         if not self.enabled:
             return None
         identity = uuid.uuid4().hex
-        started = time.time()
-        try:
-            baseline = await self.gateway.get_closed_positions(action.symbols[0], started)
-        except Exception as exc:
-            raise ProfitSettlementPending('cannot enroll entry until position history is available: ' + str(exc)) from exc
         return {'id': identity, 'client_id': 'sdp' + identity[:29],
                 'signal_id': action.signal_id, 'symbol': action.symbols[0],
                 'side': action.side.value, 'started_at': time.time(),
-                'excluded_history_keys': sorted({r['key'] for r in baseline}),
+                'exclude_pre_entry_closes': True,
                 'excluded_order_ids': [o['gate_order_id'] for o in self.state.entry_orders(action.signal_id)],
                 'pct': str(self.executor.config.profit_transfer_pct),
                 'phase': 'tracking', 'ever_position': False}
@@ -69,27 +60,13 @@ class ProfitTransfer:
         event(name, signal_id=record['signal_id'], symbol=record['symbol'],
               settlement_id=record['id'], phase=record['phase'], **fields)
 
-    async def before_entry(self):
-        if not self.enabled:
-            return
-        try:
-            await self.tick()
-        except Exception as exc:
-            raise ProfitSettlementPending('profit settlement lookup failed: ' + str(exc)) from exc
-        pending = self.pending()
-        if pending:
-            raise ProfitSettlementPending('profit settlement pending: ' + ','.join(pending))
-
-    def pending(self):
-        return [r['id'] for r in self.state.profit_transfers().get('records', {}).values()
-                if r['phase'] not in TERMINAL | {'tracking'}]
-
-    def entries(self, record):
+    def entries(self, record, *, before_orders=None):
         excluded = set(record.get('excluded_order_ids', ()))
         return [o for o in self.state.entry_orders(record['signal_id'])
-                if o.get('gate_order_id') not in excluded]
+                if o.get('gate_order_id') not in excluded
+                and (before_orders is None or o.get('gate_order_id') in before_orders)]
 
-    def matching_history(self, record, rows):
+    def matching_history(self, record, rows, *, before=None):
         """Use the latest cumulative snapshot per opening lifecycle, not every row.
 
         posId alone is not a lifecycle identity (OKX reuses it). The opening
@@ -103,6 +80,14 @@ class ProfitTransfer:
             opened, closed = number(row['opened_at']), number(row['closed_at'])
             if opened < lower or closed < opened or closed > Decimal(str(time.time() + 5)):
                 continue
+            if record.get('exclude_pre_entry_closes') and closed <= Decimal(str(record['started_at'])):
+                continue
+            if record.get('history_until') is not None and closed > Decimal(str(record['history_until'])):
+                continue
+            # Gate only reports second-level times. An ambiguous boundary
+            # belongs in review rather than in the earlier record's profit.
+            if before is not None and closed >= int(before):
+                continue
             key = row['key']
             if key in record.get('excluded_history_keys', ()):
                 continue
@@ -112,9 +97,9 @@ class ProfitTransfer:
                 raise RuntimeError('conflicting position-history snapshots')
         return list(selected.values())
 
-    async def _history(self, record):
+    async def _history(self, record, *, before=None):
         rows = await self.gateway.get_closed_positions(record['symbol'], record['started_at'])
-        return self.matching_history(record, rows)
+        return self.matching_history(record, rows, before=before)
 
     async def _refresh_closed_entry(self, amender, order):
         try:
@@ -170,33 +155,39 @@ class ProfitTransfer:
         await exiter.run(fingerprint, journal, recovering=True)
         self.log('PROFIT_EXIT_CLEANED', record)
 
-    async def _prepare(self, ledger, record):
-        if record['phase'] == 'settling':
+    async def _prepare(self, ledger, record, *, newer_start=None, before_orders=None):
+        active = self.state.active_signal_for_symbol(record['symbol'])
+        cleanup_allowed = newer_start is None and (active is None or active['signal_id'] == record['signal_id'])
+        if cleanup_allowed and record['phase'] == 'settling':
             from .market_exit import MarketExiter
             for key, journal in self.state.market_exits().items():
                 if journal.get('profit_settlement_id') == record['id']:
                     await MarketExiter(self.executor).run(key, journal, recovering=True)
-        position = await self.gateway.get_position(record['symbol'])
-        size = number(position['size'])
-        if size:
-            direction = 1 if record['side'] == 'LONG' else -1
-            if size * direction < 0:
-                raise RuntimeError('profit tracking position direction changed')
-            if not record['ever_position']:
-                self.save(ledger, record, ever_position=True)
-            return
         owner = self.state.get_signal(record['signal_id'])
         if owner is None:
             raise RuntimeError('profit tracking signal is missing')
-        rows = await self._history(record)
+        if cleanup_allowed:
+            position = await self.gateway.get_position(record['symbol'])
+            size = number(position['size'])
+            if size:
+                if owner['status'] in {'ACTIVE', 'PARTIAL'}:
+                    direction = 1 if record['side'] == 'LONG' else -1
+                    if size * direction < 0:
+                        raise RuntimeError('profit tracking position direction changed')
+                    if not record['ever_position']:
+                        self.save(ledger, record, ever_position=True)
+                return
+        owns_open_orders = cleanup_allowed and bool(self.state.open_orders(signal_id=record['signal_id']))
+        needs_cleanup = cleanup_allowed and (owns_open_orders or owner['status'] in {'ACTIVE', 'PARTIAL'})
+        rows = await self._history(record, before=newer_start)
         complete = rows and all(r['fully_closed'] for r in rows)
         if record['phase'] == 'tracking':
             # A flat, wholly unfilled grid must keep waiting. A completed
             # history record distinguishes native TP/SL/manual exit from it.
-            if not complete and owner['status'] in {'ACTIVE', 'PARTIAL'}:
+            if cleanup_allowed and not complete and owner['status'] in {'ACTIVE', 'PARTIAL'}:
                 limits = await self.gateway.get_open_futures_orders(record['symbol'])
                 filled = record['ever_position'] or any(
-                    o.get('filled_quantity') for o in self.entries(record))
+                    o.get('filled_quantity') for o in self.entries(record, before_orders=before_orders))
                 if not filled and (limits or str(record['signal_id']) in self.state.entry_submissions()):
                     return
             self.save(ledger, record, phase='settling', ended_at=time.time())
@@ -205,15 +196,16 @@ class ProfitTransfer:
             # Only skip an unfilled plan with confirmed terminal entry states.
             # Missing history after any fill must remain pending, never guessed.
             from .entry_amendment import EntryAmender
-            entries = self.entries(record)
+            entries = self.entries(record, before_orders=before_orders)
             for order in entries:
                 await EntryAmender(self.executor).refresh(order)
-            entries = self.entries(record)
+            entries = self.entries(record, before_orders=before_orders)
             initial_pending = str(record['signal_id']) in self.state.entry_submissions()
             if (not record['ever_position'] and not initial_pending
                     and all(o.get('fill_known') and o.get('exchange_status') == 'finished'
                             and not o.get('filled_quantity') for o in entries)):
-                await self._cleanup(record)
+                if needs_cleanup:
+                    await self._cleanup(record)
                 self.save(ledger, record, phase='unfilled', net_pnl='0', amount='0')
                 self.log('PROFIT_SETTLEMENT_UNFILLED', record)
             else:
@@ -221,19 +213,24 @@ class ProfitTransfer:
             return
         # Cleanup may race another entry fill. Re-read history and exposure
         # afterwards, including any extra closed lifecycle from that cleanup.
-        await self._cleanup(record)
+        if needs_cleanup:
+            await self._cleanup(record)
+        if record.get('history_until') is None:
+            # Never credit a later unrelated manual lifecycle to this record.
+            # Only actual cleanup may extend the initial flat observation.
+            self.save(ledger, record, history_until=time.time() if needs_cleanup else record['ended_at'])
         if not await self._flat_and_clear():
             self.log('PROFIT_ACCOUNT_NOT_CLEAR', record)
             return
-        final_rows = await self._history(record)
+        final_rows = await self._history(record, before=newer_start)
         if not final_rows or not all(r['fully_closed'] for r in final_rows):
             self.log('PROFIT_HISTORY_PENDING', record)
             return
         from .entry_amendment import EntryAmender
         amender = EntryAmender(self.executor)
-        for order in self.entries(record):
+        for order in self.entries(record, before_orders=before_orders):
             await self._refresh_closed_entry(amender, order)
-        entries = self.entries(record)
+        entries = self.entries(record, before_orders=before_orders)
         if not entries or any(o.get('exchange_status') != 'finished' for o in entries):
             self.log('PROFIT_FILL_AUDIT_PENDING', record)
             return
@@ -332,12 +329,25 @@ class ProfitTransfer:
         if not self.enabled:
             return
         ledger = self.state.profit_transfers()
-        for record in sorted(ledger.get('records', {}).values(), key=lambda r: r['started_at']):
+        records = sorted(ledger.get('records', {}).values(), key=lambda r: r['started_at'])
+        next_by_symbol = {}
+        next_by_signal = {}
+        boundaries = {}
+        for record in reversed(records):
+            boundaries[record['id']] = (next_by_symbol.get(record['symbol']),
+                                        next_by_signal.get(record['signal_id']))
+            next_by_symbol[record['symbol']] = record['started_at']
+            # A signal ID can be reused via recover_msg. The next entry's
+            # pre-entry order IDs delimit the earlier record's eligible fills.
+            next_by_signal[record['signal_id']] = set(record.get('excluded_order_ids', ()))
+        error = None
+        for record in records:
             if record['phase'] in TERMINAL:
                 continue
             try:
                 if record['phase'] in {'tracking', 'settling'}:
-                    await self._prepare(ledger, record)
+                    newer_start, before_orders = boundaries[record['id']]
+                    await self._prepare(ledger, record, newer_start=newer_start, before_orders=before_orders)
                 if record['phase'] in {'planned', 'submitting'}:
                     await self._transfer(ledger, record)
             except Exception as exc:
@@ -348,7 +358,12 @@ class ProfitTransfer:
                 durable = persisted['records'][record['id']]
                 self.save(persisted, durable, error=str(exc)[:1000])
                 self.log('PROFIT_SETTLEMENT_ERROR', durable, level=logging.ERROR, error=str(exc)[:1000])
-                raise
-            # Never pass an unresolved earlier settlement to book a newer one.
-            if record['phase'] not in TERMINAL | {'tracking'}:
+                ledger = self.state.profit_transfers()
+                error = error or exc
+            # A high-water calculation depends on every prior result. Gate's
+            # per-position amounts don't depend on an unresolved earlier close.
+            if self.executor.config.profit_transfer_basis == 'high_water' and (
+                    error is not None or record['phase'] not in TERMINAL | {'tracking'}):
                 break
+        if error is not None:
+            raise error
