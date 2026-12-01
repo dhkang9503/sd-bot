@@ -90,7 +90,7 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
         edit = self.modified(2, weights={2: "20"})
         await self.executor.execute_many((edit,))
         for order in self.calls("create_futures_order"):
-            expected = int(Decimal("960") * Decimal("0.20") * 10 / 4
+            expected = int(Decimal("960") * Decimal("0.20") * 11 / 4
                            / (order["price"] * Decimal("0.0001")))
             self.assertEqual(expected, order["size"])
         self.assertEqual("95", self.state.get_signal(2000)["allocation_pct"])
@@ -130,13 +130,13 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
             row = await self.gate.get_futures_order(order_id)
             result = await cancel(order_id)
             self.gate.account["available"] = str(Decimal(self.gate.account["available"])
-                + Decimal(abs(int(row["left"]))) * Decimal(row["price"]) * Decimal("0.0001") / 10)
+                + Decimal(abs(int(row["left"]))) * Decimal(row["price"]) * Decimal("0.0001") / 11)
             timeline.append("cancel")
             return result
         async def reserve(**kw):
             result = await create(**kw)
             self.gate.account["available"] = str(Decimal(self.gate.account["available"])
-                - abs(kw["size"]) * kw["price"] * Decimal("0.0001") / 10)
+                - abs(kw["size"]) * kw["price"] * Decimal("0.0001") / 11)
             timeline.append("create")
             return result
         self.gate.cancel_futures_order, self.gate.create_futures_order = release, reserve
@@ -542,3 +542,4 @@ class EntryAmendmentTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

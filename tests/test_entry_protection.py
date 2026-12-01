@@ -264,7 +264,7 @@ class EntryProtectionTests(unittest.IsolatedAsyncioTestCase):
         from live.action_executor import _execution_entry_plan
         from live.state_store import action_json
         import hashlib
-        key = hashlib.sha256((action_json(_execution_entry_plan(action))
+        key = hashlib.sha256((action_json(_execution_entry_plan(replace(action, leverage=11)))
             + '|ENTRY_GRID:4:uniform-v2').encode()).hexdigest()
         self.state.patch_signal(1566, last_entry_revision_hash=key)
         self.gate.open_price_orders['BTCUSDT']['manual'] = {'id': 'manual'}

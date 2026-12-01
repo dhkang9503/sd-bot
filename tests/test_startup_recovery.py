@@ -71,18 +71,18 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("0", self.gate.positions["BTCUSDT"]["size"])
         self.assertEqual({}, self.gate.open_futures_orders["BTCUSDT"])
 
-    async def test_old_twelve_execution_can_match_original_ten_in_channel(self):
+    async def test_old_twelve_execution_matches_original_ten_and_reopens_at_eleven(self):
         original = parse_message(self.channel_message(1466).raw_text, message_id=1466)[0]
         self.state.upsert_signal(replace(original, leverage=12), "old12", source_leverage=10,
                                  account_total="1000")
         self.write_message()
         load = AsyncMock(return_value=[self.channel_message(1466)])
         await recover_startup_message(self.path, self.executor, load_recent_messages=load)
-        load.assert_awaited_once_with(30)
+        load.assert_not_awaited()
         self.assertFalse(self.path.exists())
         self.assertEqual(1466, self.state.active_signals()[0]["signal_id"])
-        self.assertEqual(10, self.state.get_signal(1466)["leverage"])
-        self.assertEqual([10], [v["leverage"] for n, v in self.gate.calls if n == "set_leverage"])
+        self.assertEqual(11, self.state.get_signal(1466)["leverage"])
+        self.assertEqual([11], [v["leverage"] for n, v in self.gate.calls if n == "set_leverage"])
 
     async def test_positive_state_match_does_not_query_channel(self):
         self.state.upsert_signal(parse_message(self.channel_message().raw_text, message_id=1475)[0], "old")
@@ -239,7 +239,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
             leg_orders = orders[index * 4:(index + 1) * 4]
             point_count = 4
             for order in leg_orders:
-                expected = int(Decimal("960") * Decimal(weight) / 100 * 10 / point_count
+                expected = int(Decimal("960") * Decimal(weight) / 100 * 11 / point_count
                                / (order["price"] * Decimal("0.0001")))
                 self.assertEqual(expected, order["size"])
 
@@ -260,7 +260,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         orders = [data for name, data in self.gate.calls if name == "create_futures_order"]
         self.assertEqual(100, len(orders))
         self.assertEqual(Decimal("86500"), orders[19]["price"])
-        self.assertEqual(11, orders[19]["size"])
+        self.assertEqual(12, orders[19]["size"])
         self.assertTrue(all(order["signal_id"] == 1245 for order in self.state.open_orders()))
 
     async def test_externally_closed_previous_signal_is_reconciled_before_recovery(self):

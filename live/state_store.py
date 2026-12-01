@@ -162,8 +162,8 @@ class StateStore:
     def matching_entry_signal(self, action: Action) -> dict[str, Any] | None:
         """Find the original message identity for a recovered entry plan.
 
-        Execution weights may have changed after the original message. Match
-        its symbol, direction, leverage and step prices, independent of weights.
+        Match the source leverage and step prices because execution leverage
+        and weights can differ from the original message.
         """
         if len(action.symbols) != 1 or action.side is None:
             return None
@@ -173,7 +173,7 @@ class StateStore:
             for signal in self._data["signals"].values():
                 if (signal["symbol"] != action.symbols[0]
                         or signal["side"] != action.side.value
-                        or signal["leverage"] != action.leverage):
+                        or signal.get("source_leverage", signal["leverage"]) != action.leverage):
                     continue
                 stored_prices = sorted(
                     (leg["step"], Decimal(leg["low"]), Decimal(leg["high"]))

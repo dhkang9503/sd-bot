@@ -450,6 +450,14 @@ class ActionExecutor:
         source_action = action
         previous = self.state.get_signal(action.signal_id)
         action = _execution_entry_plan(action)
+        if (previous and previous['status'] in {'ACTIVE', 'PARTIAL'}
+                and (previous.get('account_total_at_entry') is not None or not self.config.live_trading)):
+            # Revisions and in-flight entries must use the grid's original sizing.
+            if source_action.leverage != previous.get('source_leverage', previous['leverage']):
+                raise ExecutionRejected('cannot amend entry symbol, direction or leverage')
+            action = replace(action, leverage=previous['leverage'])
+        elif action.leverage == 10:
+            action = replace(action, leverage=11)
         if not 1 <= action.leverage <= self.config.max_leverage:
             raise ExecutionRejected(
                 f"leverage {action.leverage} exceeds configured limit "
