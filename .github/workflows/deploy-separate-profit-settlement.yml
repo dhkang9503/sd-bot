@@ -1,0 +1,239 @@
+name: Deploy independent entry and profit settlement to EC2
+
+on:
+  push:
+    branches: [deploy/separate-profit-settlement-20261201]
+    paths: [.github/workflows/deploy-separate-profit-settlement.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-ec2
+  cancel-in-progress: true
+
+jobs:
+  test-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DEPLOY_HOST: ${{ secrets.SSH_HOST }}
+      DEPLOY_USER: ${{ secrets.SSH_USER }}
+      DEPLOY_KEY: ${{ secrets.SSH_KEY }}
+
+    steps:
+      - name: Require private repository
+        env:
+          PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
+        run: test "$PRIVATE_REPOSITORY" = true
+
+      - name: Check out tested production commit
+        uses: actions/checkout@v7
+        with:
+          ref: '57859ccef9fca9046c62e11cafd0998ffafe98f8'
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install and test
+        run: |
+          python -m pip install --requirement requirements.txt
+          python -m compileall -q live tests
+          python -m unittest discover -s tests -v
+
+      - name: Configure SSH
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_HOST"
+          test -n "$DEPLOY_USER"
+          test -n "$DEPLOY_KEY"
+
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$RUNNER_TEMP/deploy_key"
+          chmod 600 "$RUNNER_TEMP/deploy_key"
+          ssh-keyscan -T 10 -H "$DEPLOY_HOST" > "$RUNNER_TEMP/known_hosts"
+
+          cat > "$HOME/.ssh/config" <<EOF
+          Host deploy-target
+            HostName $DEPLOY_HOST
+            User $DEPLOY_USER
+            IdentityFile $RUNNER_TEMP/deploy_key
+            UserKnownHostsFile $RUNNER_TEMP/known_hosts
+            StrictHostKeyChecking yes
+            BatchMode yes
+          EOF
+          chmod 600 "$HOME/.ssh/config"
+          ssh deploy-target 'echo "SSH connection established"'
+
+      - name: Prepare EC2 deployment directory
+        run: |
+          ssh deploy-target 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          if ! command -v rsync >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y rsync
+          fi
+          mkdir -p /home/ubuntu/sd-bot
+          REMOTE
+
+      - name: Record deployment version
+        run: git rev-parse HEAD > .bot_version
+
+      - name: Preserve configured state paths
+        run: |
+          ssh deploy-target 'python3 -' < deploy/preserve_state_paths.py > "$RUNNER_TEMP/state-filters"
+
+      - name: Synchronize repository
+        run: |
+          rsync -az --delete --delete-delay --itemize-changes \
+            --filter="merge $RUNNER_TEMP/state-filters" \
+            --exclude='/.git/' \
+            --exclude='/.env' \
+            --exclude='/recover_msg.txt' \
+            --exclude='/.venv/' \
+            --exclude='*.session' \
+            --exclude='*.session-journal' \
+            --exclude='__pycache__/' \
+            --exclude='*.pyc' \
+            --exclude='/live/*.json' \
+            --exclude='/live/*.sqlite3*' \
+            --exclude='/live/.*.tmp' \
+            --exclude='/live/.trading_state.json.*.tmp' \
+            ./ deploy-target:/home/ubuntu/sd-bot/
+
+      - name: Install runtime and restart service
+        run: |
+          ssh deploy-target 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /home/ubuntu/sd-bot
+
+          if [ ! -x .venv/bin/python ]; then
+            if ! python3 -m venv .venv; then
+              sudo apt-get update
+              sudo apt-get install -y python3-venv
+              python3 -m venv .venv
+            fi
+          fi
+
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install --requirement requirements.txt
+          .venv/bin/python -m compileall -q live
+
+          sudo install -m 0644 deploy/sd-bot.service /etc/systemd/system/sd-bot.service
+          sudo systemctl daemon-reload
+          sudo systemctl enable sd-bot.service
+          sudo systemctl reset-failed sd-bot.service || true
+
+          show_service_diagnostics() {
+            sudo systemctl --no-pager --full status sd-bot.service || true
+            sudo journalctl -u sd-bot.service --no-pager -n 100 || true
+          }
+
+          if ! sudo systemctl restart sd-bot.service; then
+            show_service_diagnostics
+            exit 1
+          fi
+
+          sleep 15
+          if ! sudo systemctl is-active --quiet sd-bot.service; then
+            show_service_diagnostics
+            exit 1
+          fi
+          restarts="$(sudo systemctl show sd-bot.service --property=NRestarts --value)"
+          if [ "${restarts:-0}" -ne 0 ]; then
+            echo "sd-bot.service restarted unexpectedly: $restarts"
+            show_service_diagnostics
+            exit 1
+          fi
+
+          REMOTE
+
+
+      - name: Verify current service logs
+        run: |
+          ssh deploy-target 'cd /home/ubuntu/sd-bot && bash -se' <<'REMOTE'
+          set -euo pipefail
+          test "$(cat .bot_version)" = '57859ccef9fca9046c62e11cafd0998ffafe98f8'
+          invocation="$(sudo systemctl show sd-bot.service --property=InvocationID --value)"
+          test -n "$invocation"
+          sudo journalctl -u sd-bot.service "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager -o cat | .venv/bin/python -c '
+          import json, sys
+          rows = []
+          for line in sys.stdin:
+              try:
+                  row = json.loads(line)
+              except ValueError:
+                  continue
+              if row.get("version") == "57859ccef9fca9046c62e11cafd0998ffafe98f8":
+                  rows.append(row)
+          started = next((r for r in rows if r.get("event") == "BOT_STARTED"), None)
+          ready = sorted({r["exchange"] for r in rows if r.get("event") == "EXECUTOR_READY"})
+          listener = next((r for r in rows if r.get("event") == "live.telegram_runner"
+                           and r.get("message", "").startswith("Telegram listener started")), None)
+          errors = [r.get("event") for r in rows if r.get("level") in ("ERROR", "CRITICAL")]
+          print(json.dumps({"started": started and started["timestamp"], "version": started and started["version"],
+                            "configured_exchanges": started and started["exchanges"],
+                            "ready_exchanges": ready, "telegram_listener_started": bool(listener),
+                            "errors": errors}), flush=True)
+          assert started and set(started["exchanges"]) <= set(ready) and listener
+          '
+          sudo systemctl is-active sd-bot.service
+          sudo systemctl show sd-bot.service --property=NRestarts
+          REMOTE
+
+      - name: Observe the queued Gate entry 1665 read-only
+        run: |
+          ssh deploy-target 'cd /home/ubuntu/sd-bot && .venv/bin/python -' <<'PY'
+          import json
+          import sqlite3
+          import subprocess
+          import time
+          from pathlib import Path
+          from dotenv import dotenv_values
+
+          env = dotenv_values('.env')
+          db_path = Path(env.get('EXECUTION_QUEUE_FILE') or 'live/execution_queue.sqlite3').resolve()
+          assert db_path.is_relative_to(Path.cwd())
+          job_id = '9f990a239c134cd5be4cf259'
+          with sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=2) as db:
+              db.row_factory = sqlite3.Row
+              for _ in range(18):
+                  row = db.execute('SELECT status, progress, error, actions FROM jobs WHERE id=? AND exchange=?',
+                                   (job_id, 'GATE')).fetchone()
+                  if row is None or row['status'] in ('done', 'superseded', 'failed'):
+                      break
+                  time.sleep(5)
+          summary = {'signal_id': 1665, 'job_id': job_id, 'queue_found': row is not None}
+          if row is not None:
+              assert any(a.get('signal_id') == 1665 and a['type'] == 'UPSERT_ENTRY_PLAN'
+                         for a in json.loads(row['actions']))
+              summary.update(status=row['status'], progress=row['progress'], error=row['error'])
+          invocation = subprocess.check_output(
+              ['systemctl','show','sd-bot.service','--property=InvocationID','--value'], text=True).strip()
+          assert invocation
+          logs = subprocess.check_output(
+              ['sudo','journalctl','-u','sd-bot.service','_SYSTEMD_INVOCATION_ID='+invocation,
+               '--no-pager','-o','cat'], text=True)
+          acknowledgements = 0
+          for line in logs.splitlines():
+              try:
+                  entry = json.loads(line)
+              except ValueError:
+                  continue
+              if entry.get('job_id') != job_id:
+                  continue
+              if entry.get('event') == 'ORDER_ACKNOWLEDGED' and entry.get('signal_id') == 1665:
+                  acknowledgements += 1
+              elif entry.get('event') == 'ENTRY_SUBMISSION_COMPLETED' and entry.get('signal_id') == 1665:
+                  summary['submitted_orders'] = entry['order_count']
+                  summary['submitted_at'] = entry['timestamp']
+              elif entry.get('event') == 'JOB_COMPLETED':
+                  summary['results'] = entry['results']
+          summary['order_acknowledgements'] = acknowledgements
+          print('GATE_ENTRY_1665: ' + json.dumps(summary, ensure_ascii=False), flush=True)
+          PY
