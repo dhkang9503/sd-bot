@@ -39,7 +39,7 @@ jobs:
           from live.gateio_client import GateIOClient
           from live.profit_transfer import ProfitTransfer
 
-          def kst(t):
+          def utc(t):
               return datetime.fromtimestamp(float(t), timezone.utc).isoformat()
 
           async def main():
@@ -79,16 +79,16 @@ jobs:
                               owned = str(row['order_id']) in known
                               totals['bot_entry' if owned else 'other_entry'] += qty
                               if not owned:
-                                  unmatched[(kst(int(float(row['create_time']))), group)] += qty
+                                  unmatched[(utc(int(float(row['create_time']))), group)] += qty
                           elif closed:
                               totals['closed_long'] += closed
-                              closes[kst(int(float(row['create_time'])))] += closed
+                              closes[utc(int(float(row['create_time'])))] += closed
                       if len(rows) < 100:
                           break
                   else:
                       raise RuntimeError('trade window exceeded pagination bound')
                   history = await client.get_closed_positions('BTCUSDT', record['started_at'])
-              history = ProfitTransfer.matching_history(record, history)
+              history = ProfitTransfer.matching_history(None, record, history)
               print('[audit] ' + json.dumps({
                   'known_orders': len(known), 'trade_count': len(seen),
                   'totals': totals, 'other_entries': [[t, tag, qty] for (t, tag), qty in sorted(unmatched.items())],
