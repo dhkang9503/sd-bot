@@ -90,6 +90,39 @@ class EntryMessageTests(unittest.TestCase):
         self.assertEqual(Decimal("65000"), btc.stop_loss)
         self.assertEqual((), actions_for(483))
 
+    def test_english_long_header_and_compact_k_range_are_one_entry(self):
+        raw = "9연승중\n\n비트코인 LONG 🔼10배율\n\n1차 58.2K~58.5K 10%\n\n익절가 : 대기\n\n손절가 : 대기"
+        pasted = raw.replace("9연승중", "**9연승중**&#x20;").replace(
+            "비트코인 LONG 🔼10배율", "> **비트코인 LONG 🔼10배율**"
+        ).replace("~", r"\~")
+        for message in (raw, pasted):
+            with self.subTest(text=message):
+                action, = parse_message(message, message_id=1668)
+                self.assertEqual(ActionType.UPSERT_ENTRY_PLAN, action.type)
+                self.assertEqual(TargetKind.SIGNAL, action.target)
+                self.assertEqual(1668, action.signal_id)
+                self.assertEqual(("BTCUSDT",), action.symbols)
+                self.assertEqual(Side.LONG, action.side)
+                self.assertEqual(10, action.leverage)
+                leg, = action.entries
+                self.assertEqual((1, Decimal("58200"), Decimal("58500"), Decimal("10")),
+                                 (leg.step, leg.low, leg.high, leg.weight_pct))
+                self.assertIsNone(action.take_profit)
+                self.assertIsNone(action.stop_loss)
+
+    def test_english_short_keeps_direction_and_fixed_exits(self):
+        action, = parse_message("비트코인 short 🔽8배율\n1차 58.2~58.5K 10%\n익절가: 57K\n손절가: 59K")
+        self.assertEqual(ActionType.UPSERT_ENTRY_PLAN, action.type)
+        self.assertEqual((Side.SHORT, 8, Decimal("57000"), Decimal("59000")),
+                         (action.side, action.leverage, action.take_profit, action.stop_loss))
+
+    def test_malformed_entry_and_waiting_profit_are_not_partial_exit(self):
+        for line in ("1차 58.2K~ 10%", "1차 58200~5850010%"):
+            text = f"비트코인 LONG 🔼10배율\n{line}\n익절가 : 대기\n손절가 : 대기"
+            with self.subTest(line=line):
+                action, = parse_message(text)
+                self.assertEqual(ActionType.NOOP, action.type)
+
 
 class CloseMessageTests(unittest.TestCase):
     def test_market_stop_command_closes_all_btc(self):

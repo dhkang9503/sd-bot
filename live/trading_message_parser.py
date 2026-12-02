@@ -68,15 +68,17 @@ class Action:
 
 
 SUPPORTED_HEADER_RE = re.compile(
-    r"(?P<asset>비트코인|이더리움)\s+"
-    r"(?P<side>롱|숏)\s*"
-    r"(?P<leverage>[1-9]\d*)\s*배"
+    r"(?P<asset>비트코인|이더리움)[ \t]+"
+    r"(?P<side>롱|숏|LONG|SHORT)[ \t]*"
+    r"(?:[🔼🔽⬆⬇↑↓]\ufe0f?[ \t]*)?"
+    r"(?P<leverage>[1-9]\d*)[ \t]*배(?:율)?",
+    re.IGNORECASE,
 )
 ENTRY_LINE_RE = re.compile(
-    r"^\s*(?P<step>\d+)차\s*매수\s+"
-    r"(?P<low>[\d,.]+)\s*[~\-]\s*(?P<high>[\d,.]+)\s*"
-    r"(?P<unit>[Kk$])?\s*"
-    r"비중\s*(?P<weight>\d+(?:\.\d+)?)\s*(?:%|프로)\s*$",
+    r"^[ \t]*(?P<step>\d+)차(?:[ \t]*매수)?[ \t]+"
+    r"(?P<low>\d[\d,]*(?:\.\d+)?)[ \t]*(?P<low_unit>[Kk$])?[ \t]*\\?[~\-][ \t]*"
+    r"(?P<high>\d[\d,]*(?:\.\d+)?)[ \t]*(?P<high_unit>[Kk$])?"
+    r"(?:[ \t]*비중[ \t]*|[ \t]+)(?P<weight>\d+(?:\.\d+)?)[ \t]*(?:%|프로)[ \t]*$",
     re.MULTILINE,
 )
 UNSUPPORTED_ENTRY_RE = re.compile(
@@ -181,12 +183,12 @@ def _parse_supported_entry(
 
     legs: list[EntryLeg] = []
     for match in ENTRY_LINE_RE.finditer(text):
-        unit = match.group("unit")
+        low_unit, high_unit = match.group("low_unit", "high_unit")
         legs.append(
             EntryLeg(
                 step=int(match.group("step")),
-                low=_decimal(match.group("low"), unit),
-                high=_decimal(match.group("high"), unit),
+                low=_decimal(match.group("low"), low_unit or high_unit),
+                high=_decimal(match.group("high"), high_unit or low_unit),
                 weight_pct=_decimal(match.group("weight")),
             )
         )
@@ -194,7 +196,7 @@ def _parse_supported_entry(
         return None
 
     symbol = "BTCUSDT" if header.group("asset") == "비트코인" else "ETHUSDT"
-    side = Side.LONG if header.group("side") == "롱" else Side.SHORT
+    side = Side.LONG if header.group("side").upper() in {"롱", "LONG"} else Side.SHORT
     return Action(
         type=ActionType.UPSERT_ENTRY_PLAN,
         source_message_id=message_id,
@@ -363,13 +365,12 @@ def _parse_fixed_stop(
 
 
 def _partial_fraction(text: str) -> Decimal | None:
+    # An entry allocation followed by an 익절가 label is not an exit command.
     match = re.search(
-        r"(?P<percent>\d+(?:\.\d+)?)\s*%\s*"
-        r"(?:시장가\s*)?(?:분할\s*)?(?:반)?익절",
+        r"(?P<percent>\d+(?:\.\d+)?)[ \t]*%[ \t]*"
+        r"(?:시장가[ \t]*)?(?:분할[ \t]*)?(?:반)?익절(?!가)",
         text,
     )
-    if not match:
-        match = re.search(r"비중\s*(?P<percent>\d+(?:\.\d+)?)\s*%\s*익절", text)
     if match:
         return Decimal(match.group("percent")) / Decimal("100")
     if re.search(r"반익반(?:본|복)|반익\s*(?:ㄱ|하자|들어가자|할게)", text):
