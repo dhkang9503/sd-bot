@@ -1,0 +1,67 @@
+name: Read sd-bot startup errors and pick 1706
+on:
+  push:
+    branches: [diagnostics/bold-entry-restart-20261207]
+    paths: [.github/workflows/bold-entry-restart-check.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      SSH_KEY: ${{ secrets.SSH_KEY }}
+    steps:
+      - name: Require private repository
+        env:
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+        run: test "$REPOSITORY_PRIVATE" = "true"
+      - name: Read journal after parser deployment
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SSH_HOST"
+          test -n "$SSH_USER"
+          test -n "$SSH_KEY"
+          umask 077
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > "$RUNNER_TEMP/key"
+          ssh-keyscan -T 10 -H "$SSH_HOST" > "$RUNNER_TEMP/known_hosts"
+          test -s "$RUNNER_TEMP/known_hosts"
+          ssh -i "$RUNNER_TEMP/key" -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "$SSH_USER@$SSH_HOST" 'cd /home/ubuntu/sd-bot && .venv/bin/python -' <<'PY'
+          import collections
+          import json
+          import re
+          import subprocess
+
+          raw = subprocess.check_output(
+              ['sudo', 'journalctl', '-u', 'sd-bot.service', '--since', '2026-12-07 05:47:10 UTC',
+               '-n', '3000', '--no-pager', '-o', 'cat'], text=True)
+          rows = []
+          for line in raw.splitlines():
+              try:
+                  row = json.loads(line)
+              except ValueError:
+                  continue
+              if isinstance(row, dict) and row.get('version') == '46144f8cdf4575a4bb069e74524a984b3c8df015':
+                  rows.append(row)
+          events = []
+          for row in rows:
+              event = row.get('event')
+              if row.get('level') in ('ERROR','CRITICAL'):
+                  error = (row.get('exception') or '').splitlines()[-1:]
+                  events.append({'timestamp':row.get('timestamp'), 'event':event, 'message':row.get('message'),
+                                 'job_id':row.get('job_id'), 'exception':error})
+              elif event == 'ACTIONS_PARSED' and row.get('message_id') == 1706:
+                  for action in row.get('actions', []):
+                      events.append({k: action.get(k) for k in ('type','signal_id','symbols','side','entries')})
+              elif event == 'ENTRY_SUBMISSION_COMPLETED' and row.get('signal_id') == 1706:
+                  events.append({k:row.get(k) for k in ('timestamp','event','signal_id','order_count','job_id')})
+          print('POST_DEPLOY_CHECK: '+json.dumps({'events': events[:25],
+              'acknowledged_1706':sum(r.get('event')=='ORDER_ACKNOWLEDGED' and r.get('signal_id')==1706 for r in rows),
+              'version': '46144f8cdf4575a4bb069e74524a984b3c8df015'},ensure_ascii=False),flush=True)
+          PY
+      - name: Remove temporary SSH key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/known_hosts"
