@@ -116,6 +116,29 @@ class EntryMessageTests(unittest.TestCase):
         self.assertEqual((Side.SHORT, 8, Decimal("57000"), Decimal("59000")),
                          (action.side, action.leverage, action.take_profit, action.stop_loss))
 
+    def test_two_bold_compact_entry_legs_for_long_and_short(self):
+        leg_lines = ("1차 43.5K~44.8K 비중25%", "2차 41.3K~42.5K 비중25%")
+        for side, arrow in ((Side.LONG, "🔼"), (Side.SHORT, "🔽")):
+            header = f"비트코인 {side.value} {arrow}10배율"
+            for pasted in (False, True):
+                lines = [header, *leg_lines, "익절가 : 대기", "손절가 : 대기"]
+                if pasted:
+                    lines[0] = f"> **{header}**"
+                    lines[1:3] = ["**" + line.replace("~", r"\~") + "**\\" for line in leg_lines]
+                    lines[3] += "\\"
+                with self.subTest(side=side, pasted=pasted):
+                    action, = parse_message("\n\n".join(lines), message_id=2000)
+                    self.assertEqual(ActionType.UPSERT_ENTRY_PLAN, action.type)
+                    self.assertEqual(("BTCUSDT",), action.symbols)
+                    self.assertEqual((side, 10), (action.side, action.leverage))
+                    self.assertEqual(
+                        [(1, Decimal("43500"), Decimal("44800"), Decimal("25")),
+                         (2, Decimal("41300"), Decimal("42500"), Decimal("25"))],
+                        [(leg.step, leg.low, leg.high, leg.weight_pct) for leg in action.entries],
+                    )
+                    self.assertIsNone(action.take_profit)
+                    self.assertIsNone(action.stop_loss)
+
     def test_malformed_entry_and_waiting_profit_are_not_partial_exit(self):
         for line in ("1차 58.2K~ 10%", "1차 58200~5850010%"):
             text = f"비트코인 LONG 🔼10배율\n{line}\n익절가 : 대기\n손절가 : 대기"

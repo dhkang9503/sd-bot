@@ -75,10 +75,11 @@ SUPPORTED_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 ENTRY_LINE_RE = re.compile(
-    r"^[ \t]*(?P<step>\d+)차(?:[ \t]*매수)?[ \t]+"
+    r"^[ \t]*(?P<bold>\*\*)?(?P<step>\d+)차(?:[ \t]*매수)?[ \t]+"
     r"(?P<low>\d[\d,]*(?:\.\d+)?)[ \t]*(?P<low_unit>[Kk$])?[ \t]*\\?[~\-][ \t]*"
     r"(?P<high>\d[\d,]*(?:\.\d+)?)[ \t]*(?P<high_unit>[Kk$])?"
-    r"(?:[ \t]*비중[ \t]*|[ \t]+)(?P<weight>\d+(?:\.\d+)?)[ \t]*(?:%|프로)[ \t]*$",
+    r"(?:[ \t]*비중[ \t]*|[ \t]+)(?P<weight>\d+(?:\.\d+)?)[ \t]*(?:%|프로)"
+    r"(?(bold)\*\*)[ \t]*\\?[ \t]*$",
     re.MULTILINE,
 )
 UNSUPPORTED_ENTRY_RE = re.compile(
